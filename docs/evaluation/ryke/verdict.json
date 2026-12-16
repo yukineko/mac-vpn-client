@@ -1,0 +1,26 @@
+{
+  "decision": "ratify",
+  "author": "claude-opus-5-5 (main session, spec author)",
+  "verifier": "condukt:condukt-verifier subagent (3 rounds, separate context)",
+  "rationale": "3 回の敵対的検証で R1-R5 の実装可能性を ryke 0.3.0 の公開 API で確認し(esp.rs:76/115 seal/open、server.rs:76 take_child、sign.rs:319-322 期限検証、sign.rs:388-390 expected_dns)、骨抜きの余地(ChildSa の手製、leaf pin、タイムアウトによる偽の Err、部分一致の判定、捏造された根拠参照、壁時計依存)を acceptance で塞いだ。最終ラウンドの残指摘 N7 は検証者の提示どおりに反映し、ServerEvent::Established の実在を server.rs:30 で確認した。blocking な仮定は無く、採否の最終判断は A7 で人間に残す。",
+  "findings": [
+    {"id": "F4", "claim": "R4 の期限切れ経路で Client::connect が無期限にブロックする", "evidence_quote": "transport.rs:42 「pub fn set_read_timeout(&self, dur: Option<Duration>)」", "status": "CONFIRMED", "resolution": "R2/R4 に有限 read timeout(10 秒以下)を要求"},
+    {"id": "F5", "claim": "license の `/` 区切りの扱いが未規定", "evidence_quote": "num-bigint-dig 0.8.6 license = \"MIT/Apache-2.0\"", "status": "CONFIRMED", "resolution": "R1 に `/` は OR、括弧・優先順位・WITH の規則と解析器の単体テストを追加"},
+    {"id": "F6", "claim": "括弧付き式とルート package の扱いが未規定", "evidence_quote": "unicode-ident license = \"(MIT OR Apache-2.0) AND Unicode-3.0\"", "status": "CONFIRMED", "resolution": "SPDX の優先順位を明記し、ルート package を対象外にした"},
+    {"id": "F7", "claim": "推移的依存の license 全体はオフラインで辿れなかった", "evidence_quote": "cargo metadata --offline: no matching package named `aes` found", "status": "UNVERIFIED", "resolution": "R1 の RED/GREEN 実行で判明する事項。spec 側の問題ではない"},
+    {"id": "F8", "claim": "推移的依存が固定されていない", "evidence_quote": "A1 は ryke のみ固定", "status": "CONFIRMED", "resolution": "Cargo.lock の commit を R1 と A1 に追加"},
+    {"id": "F9", "claim": "R3 は手製の ChildSa で GREEN にできる", "evidence_quote": "esp.rs 「pub fn new」/ ChildSa::derive が公開", "status": "CONFIRMED", "resolution": "connect の戻り値と take_child の ChildSa の使用を必須化し、自作を禁止"},
+    {"id": "F10", "claim": "cas に leaf を入れるとチェーン検証を迂回できる", "evidence_quote": "sign.rs:382 「if trusted.iter().any(|t| t.as_slice() == leaf_der) {」", "status": "CONFIRMED", "resolution": "cas は CA 証明書のみと明記し、別 CA の負のケースを追加"},
+    {"id": "F11", "claim": "クライアント側のサーバー認証方式が未拘束", "evidence_quote": "旧 R2 acceptance に Server LocalAuth / Client PeerAuth の指定なし", "status": "CONFIRMED", "resolution": "両側の AuthConfig を明記"},
+    {"id": "F12", "claim": "R4 で拒否の主体を区別できない", "evidence_quote": "transport.rs:25 「Ike(#[from] IkeError),」", "status": "CONFIRMED", "resolution": "Server handle_one の AuthFailed を assert、Client 側 now_unix と CA 期間を固定"},
+    {"id": "F13", "claim": "R5 は存在検査のみで骨抜き可能", "evidence_quote": "旧 R5 acceptance の見出し・文字列存在のみ", "status": "CONFIRMED", "resolution": "表の列・完全一致の判定セル・実在検査付き根拠・固定形式の結論行を要求"},
+    {"id": "F15", "claim": "Secure Enclave 鍵を差し込めない(SigningKey が閉じた enum)", "evidence_quote": "sign.rs:96-101 「pub enum SigningKey { RsaSha256(...), EcdsaP256(p256::ecdsa::SigningKey), }」", "status": "CONFIRMED", "resolution": "外部署名器の行を 不可/部分 + sign.rs:96 に固定し、推奨節に Secure Enclave を必須化。採否は A7 で人間判断"},
+    {"id": "F16", "claim": "ESP に anti-replay が無い", "evidence_quote": "esp.rs:115 open は &self", "status": "CONFIRMED", "resolution": "機能対応表に anti-replay 行を追加"},
+    {"id": "F17", "claim": "DNS / TS / IPv6 / 証明書検証範囲の観点が欠落", "evidence_quote": "sign.rs:330-331 「It does **not** check `pathLenConstraint`, name constraints, key usage / EKU, or revocation」", "status": "CONFIRMED", "resolution": "機能対応表に行を追加、NE 動作と相互接続を未検証事項に必須化"},
+    {"id": "F18", "claim": "ECP-256 非対応が採否を左右しうる", "evidence_quote": "negotiate.rs:71 「let dh_id = [transform_id::X25519, transform_id::MODP_2048, transform_id::MODP_1024]」", "status": "CONFIRMED", "resolution": "DH 行の所見と推奨節に ECP-256 を必須化、無条件の採用を禁止"},
+    {"id": "F19", "claim": "A6 の前提が未確認扱いだった", "evidence_quote": "sign.rs:321 「if now_unix < not_before || now_unix > not_after {」", "status": "REFUTED", "refutation_evidence": "ソースで期限検証を確認し、A6 を trust anchor を除く確認済み事実に置換"},
+    {"id": "N4", "claim": "R2 の now_unix が未固定で固定証明書と壁時計で将来 RED になる", "evidence_quote": "旧 R2 PeerAuth::Cert は cas のみ指定", "status": "CONFIRMED", "resolution": "T を固定し両側の now_unix を T+1h に固定"},
+    {"id": "N5", "claim": "Client がサーバー名を照合しない", "evidence_quote": "sign.rs:388 「if let Some(name) = expected_dns {」", "status": "CONFIRMED", "resolution": "expected_dns 指定と SAN 不一致の負のケースを追加"},
+    {"id": "N7", "claim": "負のケース 2 がタイムアウトでも GREEN になる", "evidence_quote": "ike_auth.rs:456 「verify_peer_auth(cfg, &got, &octets)?;」", "status": "CONFIRMED", "resolution": "Server の ServerEvent::Established(server.rs:30)と Client の Err(DriverError::Ike(IkeError::AuthFailed)) を assert"}
+  ]
+}

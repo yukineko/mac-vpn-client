@@ -1,0 +1,133 @@
+# specforge normalize agent transcript
+# spec id : ryke-eval
+# exit    : 0
+# stdout  : 9824 bytes
+# stderr  : 0 bytes
+--- stdout ---
+全要件が G1–G4 を満たせると判断しました。要望が引用する根拠は、正典 `docs/DESIGN.md` と ryke 0.3.0 のソースで実際に確認しました。
+
+- **DESIGN.md の行番号がずれています。** 引用文は逐語で存在します。ただし「実装方式」は 13 行目、「ライセンス」は 14 行目、「認証」は 10 行目にあり、要望の `:9`、`:10`、`:6` と合いません。
+- **`client.rs:58` もずれています。** `pub fn connect(` は 69 行目にあります。
+- どちらも引用文の中身は正しいので、矛盾(G3)とは見なさず、A5 として記録しました。
+- 次の ryke 側の引用は一致しました。
+  - `README.md:45` の MIT
+  - `ike_auth.rs:40` と `ike_auth.rs:50`
+  - `negotiate.rs:71` の ECP-256 なし
+  - `lib.rs:84` の `Server`
+- ChildSa の `seal` と `open` が `src/esp.rs:76` と `src/esp.rs:115` にあることを確認しました。バイト列の入出力で往復できる前提を裏付けます。
+- DESIGN.md:30 に評価レポートの置き場所 `docs/evaluation/ryke.md` が明記されています。
+
+```toml
+[[requirement]]
+id = "R1"
+statement = "ryke-eval の normal 依存グラフ(dev/build 除く)の全 package の license 式が許容リストのみで構成され、GPL/LGPL/AGPL を含まない。"
+acceptance = [
+  "`cargo test --test license` が exit 0 になる。",
+  "normal 依存グラフに ryke が含まれる。含まれなければ失敗する。",
+  "license が空の package が 1 つでもあれば失敗する。",
+  "許容リスト(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0, Unicode-DFS-2016)外の license 式、または GPL/LGPL/AGPL を含む式があれば失敗する。OR 式はいずれか 1 つが許容なら可、AND 式は全部が許容で可。",
+]
+canon = ["docs/DESIGN.md:14 「| ライセンス | GPL 不可(strongSwan / Libreswan は使わない) |」", "ryke-0.3.0/README.md:45 「MIT — see [LICENSE.md](LICENSE.md).」"]
+falsifiable = true
+
+[[requirement]]
+id = "R2"
+statement = "ryke の Client(LocalAuth::Cert)と Server(PeerAuth::Cert)が 127.0.0.1 のエフェメラル UDP ポートで IKE_SA_INIT と IKE_AUTH を完了し、Client が Server の Identification を得る。"
+acceptance = [
+  "`cargo test --test cert_handshake` が exit 0 になる。",
+  "Client は ECDSA P-256 鍵とテスト用 CA が署名したリーフ証明書で LocalAuth::Cert を構成し、Server はそのテスト用 CA を PeerAuth::Cert で信頼する。",
+  "通信は 127.0.0.1 のエフェメラル UDP ポートのみで行う。",
+  "Client の connect が Ok を返し、Server の証明書を検証したうえで Server の Identification を得る。テストはその値を assert する。",
+]
+canon = ["ryke-0.3.0/src/ikev2/ike_auth.rs:40 「Cert { key: SigningKey, chain: Vec<Vec<u8>> },」", "ryke-0.3.0/src/ikev2/ike_auth.rs:50 「Cert { cas: Vec<Vec<u8>>, expected_dns: Option<String>, now_unix: u64 },」", "ryke-0.3.0/src/lib.rs:84 「pub use ikev2::server::{Server, ServerEvent};」", "docs/DESIGN.md:10 「| 認証 | 短期クライアント証明書(有効期間 4 時間)+ TOTP |」"]
+falsifiable = true
+
+[[requirement]]
+id = "R3"
+statement = "R2 と同じ手順で得た ChildSa の組で、ソケット無しにバイト列の入出力だけで ESP の暗号化と復号が往復し、改ざんパケットの復号は失敗する。"
+acceptance = [
+  "`cargo test --test esp_roundtrip` が exit 0 になる。",
+  "クライアント側 ChildSa で暗号化した有効な IPv4 ヘッダ付きバイト列を、サーバー側 ChildSa で復号すると元のバイト列と完全一致する。",
+  "逆方向(サーバー→クライアント)も同様に完全一致する。",
+  "暗号化・復号 API は &[u8] を受けて Vec<u8> を返す形だけで使われ、UDP ソケットを使わない。",
+  "ESP パケットの 1 バイトを改ざんして復号すると Err になる。",
+]
+canon = ["ryke-0.3.0/src/esp.rs:76 `pub fn seal(&mut self, inner: &[u8], next_header: u8) -> Result<Vec<u8>, IkeError>`", "ryke-0.3.0/src/esp.rs:115 `pub fn open(&self, packet: &[u8]) -> Result<(Vec<u8>, u8), IkeError>`", "docs/DESIGN.md:13 「| 実装方式 | NetworkExtension (NEPacketTunnelProvider) + Rust の IKEv2/ESP 実装(FFI) |」", "docs/DESIGN.md:22 「packetFlow  <-> FFI <-> Rust IKEv2/ESP」"]
+falsifiable = true
+
+[[requirement]]
+id = "R4"
+statement = "有効期間 4 時間のクライアント証明書は、Server の now_unix が期間内なら R2 のハンドシェイクが成功し、期限後なら Server が拒否して Client の connect がエラーになる。"
+acceptance = [
+  "`cargo test --test cert_expiry` が exit 0 になる。",
+  "クライアント証明書は notBefore = T、notAfter = T + 4h(14400 秒)で生成する。",
+  "Server の now_unix = T + 1h のとき、connect が Ok を返す。",
+  "Server の now_unix = T + 5h のとき、Server は IKE_AUTH を拒否し、Client の connect が Err を返す。",
+]
+canon = ["docs/DESIGN.md:10 「短期クライアント証明書(有効期間 4 時間)+ TOTP」", "ryke-0.3.0/src/ikev2/ike_auth.rs:50 「Cert { cas: Vec<Vec<u8>>, expected_dns: Option<String>, now_unix: u64 },」"]
+falsifiable = true
+
+[[requirement]]
+id = "R5"
+statement = "docs/evaluation/ryke.md が 4 つの必須見出しと、機能対応表の必須 7 行を持つ。"
+acceptance = [
+  "`cargo test --test report` が exit 0 になる。",
+  "docs/evaluation/ryke.md が存在する。",
+  "見出し `## ライセンス`、`## 機能対応表`、`## 未検証事項`、`## 推奨` をすべて含む。",
+  "`## 機能対応表` に、DH グループ、署名方式、外部署名器(Secure Enclave)の差し込み可否、NAT-T、MOBIKE、CHILD_SA rekey、証明書差し替えによる再認証の 7 行が含まれる。",
+  "`## 未検証事項` に、独立実装(strongSwan・既存サーバー)との相互接続を行っていないことが明記されている。",
+  "DH グループの行に ECP-256 非対応(X25519 / MODP_2048 / MODP_1024 のみ)の所見が記録されている。",
+]
+canon = ["docs/DESIGN.md:30 「ryke (crates.io, MIT): IKEv2 initiator/responder + userspace ESP。評価は `docs/evaluation/ryke.md`。」", "ryke-0.3.0/src/ikev2/negotiate.rs:71 「let dh_id = [transform_id::X25519, transform_id::MODP_2048, transform_id::MODP_1024]」", "docs/DESIGN.md:25 「NWPathMonitor: ネットワーク切替 -> MOBIKE / 再接続」", "docs/DESIGN.md:26 「Secure Enclave 端末鍵 + 4 時間証明書の更新」"]
+falsifiable = true
+
+[[assumption]]
+id = "A1"
+statement = "ryke は 0.3.0 に固定し、Cargo.toml で `ryke = \"=0.3.0\"` と指定して評価する。"
+basis = "要望の A1 を踏襲した。DESIGN.md は候補ライブラリとして ryke を挙げるだけでバージョンを定めていない。後から差し替えても害が小さい。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A2"
+statement = "既存 IKEv2 サーバーの proposal は未入手なので、ryke の既定(X25519、AES-GCM-16-256、PRF-HMAC-SHA256)で評価する。ECP-256 非対応などはレポートの所見として記録する。"
+basis = "DESIGN.md:9 は既存サーバーを使うとだけ書き、proposal の値はどこにも無い。値を推測せず、ryke 側の既定値と所見の記録に留める。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A3"
+statement = "独立実装との相互接続は行わず、ryke 同士のループバックで代替する。レポートの「未検証事項」に明記する。"
+basis = "要望の A3 を踏襲した(Docker なし、root 権限と外部送信を避ける)。DESIGN.md には相互接続試験の要求が無い。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A4"
+statement = "テスト用の CA と証明書はテスト内で生成するか固定のテストデータとして置く。ネットワークは 127.0.0.1 のみを使う。"
+basis = "要望の A4 を踏襲した。テストデータの形式は DESIGN.md に規定が無く、永続化される外部仕様でもない。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A5"
+statement = "要望が引用する DESIGN.md の行番号(:6、:9、:10)と client.rs:58 は実際の位置とずれているが、引用文は逐語で存在するので、canon には実際の行番号(DESIGN.md:10/13/14、client.rs:69)を使う。"
+basis = "DESIGN.md を Read した結果、引用文は 10 行目(認証)、13 行目(実装方式)、14 行目(ライセンス)にあった。ryke の `pub fn connect(` は client.rs:69 にあった。行番号の誤記だけで、内容の矛盾ではない。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A6"
+statement = "R4 の期限判定は ryke の now_unix による検証が notBefore/notAfter を実際に見ることを前提にする。見ていなければ cert_expiry が RED になり、その事実を「ryke は期限を検証しない」という所見としてレポートに記録する。"
+basis = "ike_auth.rs:50 に now_unix 引数があることは確認した。ただし検証ロジックが期間内外を拒否するかは、このランで実行していないので未確認。反証可能な形のまま仕様化した。"
+reversible = true
+blocking = false
+```
+
+<<<SPEC_DRAFT>>>
+rigor: pass
+needs_user: no
+summary: ryke 0.3.0 評価の 5 要件(R1 ライセンス、R2 証明書ハンドシェイク、R3 ESP 往復、R4 4 時間証明書の期限、R5 評価レポート)を、すべて反証可能な acceptance と DESIGN.md・ryke ソースの逐語根拠つきで仕様化した。仮定 A1〜A6 は可逆で、blocking なし。
+
+--- stderr ---
+

@@ -1,0 +1,20 @@
+[project]
+name = "ryke-eval"
+root = "."
+target_root = "../../../../src/mac-vpn-worktrees/eval-ryke"
+
+[agent]
+command = "claude"
+args = [
+  "--print",
+  "--model", "sonnet",
+  "--allowedTools", "Read", "Glob", "Grep",
+  "Bash(git diff *)", "Bash(git log *)", "Bash(git show *)", "Bash(git status *)",
+  "--disallowedTools", "Edit", "Write", "NotebookEdit", "WebFetch",
+]
+
+[output]
+spec_dir = "specs"
+sentinel = ".specforge-pending"
+impl_prompt_dir = "specs/prompts"
+impl_dir = "specs/impl"

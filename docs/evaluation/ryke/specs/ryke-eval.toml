@@ -1,0 +1,152 @@
+[spec]
+id = "ryke-eval"
+title = "ryke 0.3.0 を macOS IKEv2 クライアントの部品として採用できるかの評価"
+status = "draft"
+provenance_commit = "6cdb302"
+date = "2026-12-16"
+canon = ["docs/DESIGN.md"]
+
+[[requirement]]
+id = "R1"
+assumptions = ["A1"]
+statement = "ryke-eval の normal 依存グラフ(dev/build 依存を除き、ルート package ryke-eval 自身も除く)の全 package の license 式が許容リストだけで構成され、GPL/LGPL/AGPL を含まない。依存は Cargo.lock で固定される。"
+acceptance = [
+    "`cargo test --test license` が exit 0 になる。テストは `cargo metadata --format-version 1 --locked` の resolve グラフをルートから normal 依存(dep_kinds の kind が null)だけで辿る。",
+    "normal 依存グラフに ryke 0.3.0 が含まれる。含まれなければ失敗する。",
+    "license が空または欠落した package が 1 つでもあれば失敗する(license_file だけの package も失敗)。",
+    "許容リストは MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0, Unicode-DFS-2016。式の解釈: `/` は OR とみなす。括弧を解釈し、AND は OR より強く結合する(SPDX)。`X WITH Y` は X として扱う。OR はいずれか 1 つが許容なら可、AND は全項が許容で可。GPL/LGPL/AGPL を含む項は許容にならない。",
+    "式の解析器自体の単体テストを同じテストファイルに置く: `MIT/Apache-2.0` は可、`(MIT OR Apache-2.0) AND Unicode-3.0` は可、`MIT AND GPL-3.0` は不可、`GPL-2.0 OR LGPL-2.1` は不可、空文字列は不可。",
+    "リポジトリ直下に Cargo.lock を commit する。",
+]
+canon = [
+    "docs/DESIGN.md:14 「| ライセンス | GPL 不可(strongSwan / Libreswan は使わない) |」",
+    "ryke-0.3.0/README.md:45 「MIT — see [LICENSE.md](LICENSE.md).」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R2"
+assumptions = ["A1", "A2", "A4"]
+statement = "ryke の Client と Server が、双方とも証明書(RFC 7427 署名、ECDSA P-256)で認証し、127.0.0.1 のエフェメラル UDP ポートで IKE_SA_INIT と IKE_AUTH を完了する。別 CA の証明書は Server が拒否する。"
+acceptance = [
+    "`cargo test --test cert_handshake` が exit 0 になる。",
+    "テスト用 CA 1 つと、その CA が署名した Server 用リーフ・Client 用リーフ(いずれも ECDSA P-256)を使う。",
+    "Server の AuthConfig: local = LocalAuth::Cert(Server リーフと鍵)、peer = PeerAuth::Cert { cas = [テスト用 CA の証明書だけ] }。Client の AuthConfig: local = LocalAuth::Cert(Client リーフと鍵)、peer = PeerAuth::Cert { cas = [テスト用 CA の証明書だけ] }。cas にリーフ証明書を入れてはならない。",
+    "基準時刻 T を固定値で置き、CA とリーフはすべて T - 1h から T + 24h まで有効にする。Server と Client の PeerAuth::Cert の now_unix はどちらも T + 1h に固定する(壁時計を使わない)。",
+    "Client の PeerAuth::Cert に expected_dns = Some(Server リーフの SAN の DNS 名) を指定する。",
+    "Client には有限の read timeout(10 秒以下)を設定する。",
+    "正のケース: Client::connect が Ok を返す。",
+    "負のケース 1: 別に生成した CA が署名した Client リーフで接続すると、Server の handle_one が Err(DriverError::Ike(IkeError::AuthFailed)) を返し、Client::connect は timeout 内に Err を返す。",
+    "負のケース 2: 同じテスト用 CA が署名したが SAN が expected_dns と異なる Server リーフを Server が使うと、Server の handle_one は ServerEvent::Established を返し(Server 側の認証は成功)、Client::connect は Err(DriverError::Ike(IkeError::AuthFailed)) を返す。",
+]
+canon = [
+    "ryke-0.3.0/src/ikev2/ike_auth.rs:40 「Cert { key: SigningKey, chain: Vec<Vec<u8>> },」",
+    "ryke-0.3.0/src/ikev2/ike_auth.rs:50 「Cert { cas: Vec<Vec<u8>>, expected_dns: Option<String>, now_unix: u64 },」",
+    "ryke-0.3.0/src/ikev2/sign.rs:382 「if trusted.iter().any(|t| t.as_slice() == leaf_der) {」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R3"
+assumptions = ["A1", "A2", "A4"]
+statement = "R2 の正のケースと同じハンドシェイクで得た ChildSa の組で、ソケットを使わないバイト列 API(EspSa::seal / EspSa::open)により IPv4 パケットを双方向に暗号化・復号でき、改ざんは検出される。"
+acceptance = [
+    "`cargo test --test esp_roundtrip` が exit 0 になる。",
+    "Client 側の ChildSa は Client::connect の戻り値、Server 側の ChildSa は Server::take_child で得たものを使う。EspSa::new や ChildSa::derive でテスト自身が鍵を作ってはならない。",
+    "有効な IPv4 ヘッダを持つバイト列(20 バイト以上)を Client の outbound.seal で暗号化し、Server の inbound.open で復号すると元のバイト列と next_header が一致する。Server の outbound → Client の inbound の逆方向も一致する。",
+    "暗号文の任意の 1 バイトを反転したパケットの open は Err を返す。",
+]
+canon = [
+    "ryke-0.3.0/src/esp.rs:76 「pub fn seal(&mut self, inner: &[u8], next_header: u8) -> Result<Vec<u8>, IkeError>」",
+    "ryke-0.3.0/src/esp.rs:115 「pub fn open(&self, packet: &[u8]) -> Result<(Vec<u8>, u8), IkeError>」",
+    "ryke-0.3.0/src/ikev2/server.rs:76 「pub fn take_child(&mut self, spi_i: u64, spi_r: u64) -> Option<ChildSa>」",
+    "docs/DESIGN.md:13 「| 実装方式 | NetworkExtension (NEPacketTunnelProvider) + Rust の IKEv2/ESP 実装(FFI) |」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R4"
+assumptions = ["A1", "A4", "A6"]
+statement = "有効期間 4 時間のクライアント証明書について、Server の now_unix が期間内なら認証が成功し、期限後なら Server が IKE_AUTH を AuthFailed で拒否する。"
+acceptance = [
+    "`cargo test --test cert_expiry` が exit 0 になる。",
+    "基準時刻 T を固定値で置く。Client リーフは notBefore = T、notAfter = T + 4h。テスト用 CA と Server リーフは T - 1h から T + 24h まで有効にする。R2 と同じく cas は CA の証明書だけ。",
+    "Client の PeerAuth::Cert の now_unix は T + 1h(Server 証明書の期間内)に固定する。",
+    "Server の PeerAuth::Cert の now_unix が T + 1h のとき Client::connect は Ok を返す。",
+    "Server の now_unix が T + 5h のとき、Server の handle_one が Err(DriverError::Ike(IkeError::AuthFailed)) を返し、Client::connect は有限の read timeout(10 秒以下)内に Err を返す。",
+]
+canon = [
+    "ryke-0.3.0/src/ikev2/sign.rs:319 「fn within_validity(cert_der: &[u8], now_unix: u64)」",
+    "docs/DESIGN.md:10 「| 認証 | 短期クライアント証明書(有効期間 4 時間)+ TOTP |」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R5"
+assumptions = ["A2", "A3", "A7"]
+statement = "評価レポート docs/evaluation/ryke.md が、ライセンス・機能対応表・未検証事項・推奨を、判定と ryke ソースの根拠つきで記述する。"
+acceptance = [
+    "`cargo test --test report` が exit 0 になる。テストは docs/evaluation/ryke.md を読んで以下を検査する。",
+    "見出し `## ライセンス`、`## 機能対応表`、`## 未検証事項`、`## 推奨` がある。",
+    "機能対応表は列 `| 項目 | 判定 | 根拠 | 所見 |` を持つ Markdown 表で、項目セルが次のラベルと完全一致する行がそれぞれちょうど 1 行ある: DH グループ、署名方式、外部署名器、NAT-T、MOBIKE、CHILD_SA rekey、再認証、anti-replay、Traffic Selector、DNS、IPv6、証明書検証範囲。",
+    "各行の判定セル(前後の空白を除く)は 可 / 不可 / 部分 / 未検証 のいずれかと完全一致する。",
+    "各行の根拠セルは `<相対パス>.rs:<行番号>` 形式の参照を 1 つ以上含み、テストは `cargo metadata` で得た ryke パッケージのディレクトリ基準でそのファイルが存在し行番号がファイルの行数以内であることを確かめる。",
+    "外部署名器の行の判定は 不可 または 部分 で、根拠に `src/ikev2/sign.rs:96` を含む。DH グループの行の所見に `ECP-256` が現れる。",
+    "`## 未検証事項` の節に、strongSwan、既存サーバー、NetworkExtension の 3 語がそれぞれ現れる。",
+    "`## 推奨` の節に `結論: ` で始まる行がちょうど 1 行あり、その残りが `条件付き採用` または `不採用` と完全一致する(無条件の `採用` は不可)。同じ節に `Secure Enclave` と `ECP-256` が現れる。",
+]
+canon = [
+    "docs/DESIGN.md:23 「setTunnelNetworkSettings: 仮想 IP / includedRoutes / DNS」",
+    "docs/DESIGN.md:25 「Secure Enclave 端末鍵 + 4 時間証明書の更新」",
+    "ryke-0.3.0/src/ikev2/negotiate.rs:71 「let dh_id = [transform_id::X25519, transform_id::MODP_2048, transform_id::MODP_1024]」",
+]
+falsifiable = true
+
+[[assumption]]
+id = "A1"
+statement = "ryke は =0.3.0 に固定し、推移的依存は commit した Cargo.lock で固定して評価する。"
+basis = "評価結果の再現性のため。crates.io の最新が 0.3.0(cargo info で確認)。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A2"
+statement = "既存 IKEv2 サーバーの proposal(DH グループ・暗号)は未入手。評価は ryke の既定(X25519、AES-GCM-16-256、PRF-HMAC-SHA256)で行い、ECP-256 非対応は所見として記録する。そのため推奨は無条件の採用にできない。"
+basis = "ryke-0.3.0/src/ikev2/negotiate.rs:71 の DH 候補に ECP-256 が無い。既存サーバーの設定はユーザーからまだ受け取っていない。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A3"
+statement = "独立実装(strongSwan・既存サーバー)との相互接続と、Apple ターゲット(NetworkExtension 拡張内)での動作はこのランでは検証しない。ryke 同士のループバックで代替し、レポートの未検証事項に明記する。"
+basis = "Docker が無く、root 権限と外部サーバーへの送信を避ける。NE 拡張には署名と entitlement が要る。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A4"
+statement = "テスト用の CA と証明書はテスト内で生成するか固定のテストデータとして target に置く。ネットワークは 127.0.0.1 のみ使う(コードの目視で確認し、テストでは機械検査しない)。"
+basis = "テストデータの形式は DESIGN.md に規定が無い。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A5"
+statement = "要望の行番号の誤記は実際の位置(DESIGN.md:10/13/14、client.rs:69)に読み替える。"
+basis = "引用文は逐語で存在し、行番号だけがずれていた。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A6"
+statement = "ryke は検証チェーン上の trust anchor を除く各証明書(リーフと中間 CA)の notBefore/notAfter を now_unix で検査する(now < notBefore または now > notAfter で AuthFailed)。境界 T + 4h ちょうどは有効なので、R4 は境界を避けて T + 1h と T + 5h を使う。"
+basis = "ryke-0.3.0/src/ikev2/sign.rs:319-322 「if now_unix < not_before || now_unix > not_after { return Err(IkeError::AuthFailed);」を検証者がソースで確認した。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A7"
+statement = "最終的な採否はレポートを見て人間が決める。レポートは Secure Enclave 鍵を差し込めないこと(SigningKey が閉じた enum)と ECP-256 非対応を、採用の条件(フォークや追加実装が要る点)として明記する。"
+basis = "ryke-0.3.0/src/ikev2/sign.rs:96-101 の SigningKey は RsaSha256 と EcdsaP256 のメモリ上の鍵だけを持つ。不採用とするかは事業判断であり、このランでは決めない。"
+reversible = true
+blocking = false
