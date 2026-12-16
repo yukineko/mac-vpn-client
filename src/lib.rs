@@ -4,3 +4,4 @@ pub mod pki;
 pub mod secure_enclave;
 pub mod csr;
 pub mod rotation;
+pub mod ffi;

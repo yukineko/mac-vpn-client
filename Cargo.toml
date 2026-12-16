@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 ryke = "=0.3.0"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
