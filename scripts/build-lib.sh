@@ -22,6 +22,11 @@ if [ -z "${SDKROOT:-}" ]; then
     export SDKROOT
 fi
 
+# Keep local paths (home directory, checkout location) out of panic messages and debug
+# info, so the archives can be published.
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=ryke-eval --remap-path-prefix=$HOME=~"
+export RUSTFLAGS
+
 targets="aarch64-apple-darwin x86_64-apple-darwin"
 
 mkdir -p dist/debug dist/release dist/include
@@ -45,6 +50,13 @@ done
 # -S: drop debug symbols only. The exported ryke_vpn_* symbols must stay.
 strip -S dist/release/libryke_eval.a
 cp include/ryke_vpn.h dist/include/
+
+for variant in debug release; do
+    if strings "dist/$variant/libryke_eval.a" | grep -q -e "$HOME" -e "$root"; then
+        echo "local path leaked into dist/$variant/libryke_eval.a" >&2
+        exit 1
+    fi
+done
 
 link_libs="-framework Security -framework CoreFoundation -liconv"
 for variant in debug release; do
