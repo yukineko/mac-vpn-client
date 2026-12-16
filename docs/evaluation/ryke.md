@@ -4,7 +4,7 @@
 
 ## ライセンス
 
-MIT(README.md:45、全文は LICENSE.md)。GPL ではなく、社内配布に支障はない。依存クレートのライセンスは本評価の範囲外で、採用時に cargo-deny 等で別途確認する。
+MIT(README.md:45、全文は LICENSE.md)。GPL ではなく、社内配布に支障はない。依存クレート(ryke-eval の normal 依存 101 crate)のライセンスは tests/license.rs で検査し、すべて MIT / Apache-2.0 / BSD / Unicode-3.0 などの許容リストで満たせることを確認した(ring・aws-lc-rs は含まない)。
 
 ## 機能対応表
 
@@ -44,5 +44,5 @@ MIT(README.md:45、全文は LICENSE.md)。GPL ではなく、社内配布に支
 
 - Secure Enclave: SigningKey が閉じた enum で外部署名器を差し込めない(src/ikev2/sign.rs:96)ため、このままでは端末鍵を Secure Enclave に置けない。フォークして署名器の trait(または署名クロージャ)を LocalAuth::Cert に通す必要がある。変更は sign.rs と ike_auth.rs の数か所で、見積もりは 100 から 300 行程度、数日規模。Secure Enclave は ECDSA P-256 を持てるので、ryke の ECDSA P-256 方式とは合う。ただし 4 時間証明書の鍵を端末鍵とするか、署名ごとに Secure Enclave を呼ぶかの設計は DESIGN.md 側で決める。
 - ECP-256: DH が X25519 / MODP のみ(src/ikev2/negotiate.rs:71)で、既存サーバーが ECP-256(グループ 19)を要求する場合は接続できない。ECP-256 の KE 生成・共有秘密の追加と提案への登録が必要で、p256 クレートが既に依存にあるため見積もりは 100 から 200 行程度。まず既存サーバーの proposal を入手(仮定 A2)して、必要かどうかを確定するのが先。
-- そのほか採用前に補うもの: ESP の anti-replay(Network Extension に ESP を任せるなら不要)、DNS の取得(下位 API で CP をパース)、証明書検証の EKU と expected_dns の指定、再認証の切り替え手順、NAT-T のイニシエータ側(NAT 検出とポート 4500 への移行)。MOBIKE の経路更新は利用側で実装する。
+- そのほか採用前に補うもの: ESP の anti-replay(NEPacketTunnelProvider は ESP を処理しないので、ユーザー空間 ESP 側で実装が要る)、DNS の取得(下位 API で CP をパース)、証明書検証の EKU と expected_dns の指定、再認証の切り替え手順、NAT-T のイニシエータ側(NAT 検出とポート 4500 への移行)。MOBIKE の経路更新は利用側で実装する。
 - 条件が満たせない場合(フォークを保守できない、サーバーが ECP-256 のみで追加実装も難しい、strongSwan 等との相互接続で問題が出る)は不採用とし、別の IKEv2 実装を検討する。上の未検証事項の相互接続テストを先に行うことを勧める。
