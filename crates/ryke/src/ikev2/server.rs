@@ -40,6 +40,7 @@ pub struct Server<E> {
     auth: AuthConfig,
     sessions: HashMap<(u64, u64), CompletedSaInit>,
     children: HashMap<(u64, u64), ChildSa>,
+    peers: HashMap<(u64, u64), SocketAddr>,
     tunnel: ServerTunnelConfig,
 }
 
@@ -56,6 +57,7 @@ impl<E: Entropy> Server<E> {
             auth,
             sessions: HashMap::new(),
             children: HashMap::new(),
+            peers: HashMap::new(),
             tunnel: ServerTunnelConfig::default(),
         })
     }
@@ -82,6 +84,17 @@ impl<E: Entropy> Server<E> {
     /// which mutates the sequence counters).
     pub fn take_child(&mut self, spi_i: u64, spi_r: u64) -> Option<ChildSa> {
         self.children.remove(&(spi_i, spi_r))
+    }
+
+    /// Source address of the `IKE_AUTH` request for an IKE SA.
+    pub fn peer_addr(&self, spi_i: u64, spi_r: u64) -> Option<SocketAddr> {
+        self.peers.get(&(spi_i, spi_r)).copied()
+    }
+
+    /// Give up the IKE handshake driver and return its UDP transport (same
+    /// socket), e.g. to carry ESP for a taken CHILD SA.
+    pub fn into_transport(self) -> UdpTransport {
+        self.transport
     }
 
     /// Receive one datagram and advance the handshake it belongs to.
@@ -111,6 +124,7 @@ impl<E: Entropy> Server<E> {
                 self.transport.send_to(&response, from)?;
                 let child = ChildSa::derive(&sa.keys.sk_d, &sa.ni, &sa.nr, Role::Responder, child_spi, peer_child_spi);
                 self.children.insert(key, child);
+                self.peers.insert(key, from);
                 Ok(ServerEvent::Established { spi_i: key.0, spi_r: key.1, peer_id })
             }
             _ => Ok(ServerEvent::Ignored),

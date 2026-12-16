@@ -44,3 +44,11 @@ signer in this setup; it is exercised only by direct (unit-level) checks.
   `ike_auth::responder_process_auth_with_config`. `responder_process_auth` and
   `initiator_verify_auth` keep their signatures. DNS is only sent when an address is
   assigned (it rides in the same CP reply).
+
+## FFI support (ryke-ffi)
+
+- Added `Client::into_transport(self) -> UdpTransport` and
+  `Server::into_transport(self) -> UdpTransport` so ESP can share the IKE socket.
+- Added `Server::peer_addr(spi_i, spi_r) -> Option<SocketAddr>`: source address of the
+  `IKE_AUTH` request, recorded when the CHILD SA is established.
+  `ServerEvent::Established` is unchanged.

@@ -26,6 +26,12 @@ impl<E: Entropy> Client<E> {
         Ok(Self { transport: UdpTransport::bind(addr)?, entropy })
     }
 
+    /// Give up the IKE driver and return its UDP transport (same socket), so ESP
+    /// can share the IKE socket.
+    pub fn into_transport(self) -> UdpTransport {
+        self.transport
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.transport.local_addr()
     }
