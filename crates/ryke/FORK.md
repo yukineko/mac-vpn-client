@@ -27,3 +27,20 @@ Secure Enclave key) cannot be plugged in.
 
 Auth method 9 (`sign_ecdsa_p256_raw`) is not used by the handshake with an external
 signer in this setup; it is exercised only by direct (unit-level) checks.
+
+## Client core changes (anti-replay, tunnel config)
+
+- `EspSa::open` (still `&self`) now enforces an RFC 4303 64-wide anti-replay window
+  held in a `Mutex`. Duplicates and out-of-window sequence numbers (and seq 0) are
+  rejected before decryption; the sequence number is recorded only after the ICV
+  verifies (re-checked under the lock), so forged packets never move the window.
+- Added `TunnelConfig` (assigned IPv4, DNS list, TSr ranges) and `ServerTunnelConfig`
+  (`assign_ipv4`, `dns`, `remote_ts`; empty `remote_ts` = all routes), both
+  re-exported at the crate root.
+- `Client::connect_with_config` / `authenticate_with_config` parse the CP DNS
+  attributes and TSr from the received IKE_AUTH response. `Client::connect` is unchanged.
+- `Server::set_tunnel_config` wires the virtual IP, all DNS servers (previously only
+  the first) and TSr into the IKE_AUTH response via
+  `ike_auth::responder_process_auth_with_config`. `responder_process_auth` and
+  `initiator_verify_auth` keep their signatures. DNS is only sent when an address is
+  assigned (it rides in the same CP reply).

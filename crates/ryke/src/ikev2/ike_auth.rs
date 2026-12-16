@@ -23,8 +23,8 @@ use crate::ikev2::message::{
     encode_payload_chain, first_payload_type, payloads, ExchangeType, Flags, IkeHeader, PayloadType,
 };
 use crate::ikev2::payload::{
-    auth_method, protocol_id, sighash, transform_id, transform_type, Authentication, CertRequest,
-    Certificate, Configuration, Identification, Proposal, SecurityAssociation, TrafficSelector,
+    auth_method, config_attr, protocol_id, sighash, transform_id, transform_type, Authentication, CertRequest,
+    Certificate, ConfigAttr, Configuration, Identification, Proposal, SecurityAssociation, TrafficSelector,
     TrafficSelectors, Transform,
 };
 use std::net::Ipv4Addr;
@@ -79,6 +79,26 @@ pub struct AssignedConfig {
     pub dns: Vec<Ipv4Addr>,
 }
 
+/// The tunnel parameters a client learned from the responder's `IKE_AUTH`
+/// response: CP(CFG_REPLY) address + DNS servers, and the TSr ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TunnelConfig {
+    pub assigned_ipv4: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    /// TSr as IPv4 `(start, end)` ranges.
+    pub remote_ts: Vec<(Ipv4Addr, Ipv4Addr)>,
+}
+
+/// What a responder hands the client (server-side counterpart of [`TunnelConfig`]).
+/// `Default` = no virtual IP, no DNS, TSr = all routes.
+#[derive(Debug, Clone, Default)]
+pub struct ServerTunnelConfig {
+    pub assign_ipv4: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    /// Empty means all routes (0.0.0.0-255.255.255.255).
+    pub remote_ts: Vec<(Ipv4Addr, Ipv4Addr)>,
+}
+
 /// A default ESP CHILD SA offer: AES-GCM-16-256 + ESN none, with the given SPI.
 pub fn esp_offer(spi: u32) -> SecurityAssociation {
     SecurityAssociation {
@@ -127,7 +147,7 @@ struct AuthPayloads {
     /// The inner IPv4 the peer assigned us via a Configuration Payload
     /// (CFG_REPLY, INTERNAL_IP4_ADDRESS) — set only on the initiator's parse of
     /// the responder's response.
-    assigned_ip4: Option<Ipv4Addr>,
+    tunnel: TunnelConfig,
 }
 
 /// The ESP CHILD SA SPI carried by an IKE_AUTH SA payload — the 4-byte SPI of the
@@ -148,6 +168,7 @@ fn parse_auth_inner(first: PayloadType, inner: &[u8]) -> Result<AuthPayloads, Ik
     let mut certs = Vec::new();
     let mut child_spi = None;
     let mut assigned_ip4 = None;
+    let mut tunnel = TunnelConfig::default();
     for payload in payloads(first, inner) {
         let payload = payload?;
         match payload.payload_type {
@@ -162,6 +183,26 @@ fn parse_auth_inner(first: PayloadType, inner: &[u8]) -> Result<AuthPayloads, Ik
             PayloadType::Configuration => {
                 if let Ok(cp) = Configuration::parse(payload.data) {
                     assigned_ip4 = cp.assigned_ipv4();
+                    tunnel.dns = cp
+                        .attrs
+                        .iter()
+                        .filter(|a| a.attr_type == config_attr::INTERNAL_IP4_DNS && a.value.len() == 4)
+                        .map(|a| Ipv4Addr::new(a.value[0], a.value[1], a.value[2], a.value[3]))
+                        .collect();
+                }
+            }
+            PayloadType::TrafficSelectorResponder => {
+                if let Ok(ts) = TrafficSelectors::parse(payload.data) {
+                    tunnel.remote_ts = ts
+                        .selectors
+                        .iter()
+                        .filter(|t| t.start_addr.len() == 4 && t.end_addr.len() == 4)
+                        .map(|t| {
+                            let a = &t.start_addr;
+                            let b = &t.end_addr;
+                            (Ipv4Addr::new(a[0], a[1], a[2], a[3]), Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+                        })
+                        .collect();
                 }
             }
             _ => {} // TS / N / CERTREQ not needed here
@@ -172,7 +213,7 @@ fn parse_auth_inner(first: PayloadType, inner: &[u8]) -> Result<AuthPayloads, Ik
         auth: auth.ok_or(IkeError::MissingPayload("AUTH"))?,
         certs,
         child_spi,
-        assigned_ip4,
+        tunnel: TunnelConfig { assigned_ipv4: assigned_ip4, ..tunnel },
     })
 }
 
@@ -350,6 +391,24 @@ pub fn responder_process_auth(
     iv: &[u8; 8],
     assigned: Option<&AssignedConfig>,
 ) -> Result<(Vec<u8>, Identification, u32), IkeError> {
+    let tc = assigned.map(|a| ServerTunnelConfig {
+        assign_ipv4: Some(a.ip),
+        dns: a.dns.clone(),
+        remote_ts: Vec::new(),
+    });
+    responder_process_auth_with_config(sa, request, cfg, child_spi, iv, tc.as_ref())
+}
+
+/// Like [`responder_process_auth`] but driven by a [`ServerTunnelConfig`]: all
+/// DNS servers go into the CP, and TSr is `remote_ts` (all routes if empty).
+pub fn responder_process_auth_with_config(
+    sa: &CompletedSaInit,
+    request: &[u8],
+    cfg: &AuthConfig,
+    child_spi: u32,
+    iv: &[u8; 8],
+    tunnel: Option<&ServerTunnelConfig>,
+) -> Result<(Vec<u8>, Identification, u32), IkeError> {
     // The initiator encrypts with SK_ei.
     let (first, inner) = open_encrypted_gcm(request, &sa.keys.sk_ei)?;
     let got = parse_auth_inner(first, &inner)?;
@@ -371,18 +430,36 @@ pub fn responder_process_auth(
     // CP(CFG_REPLY) with the assigned inner IP (+ DNS) — a native client needs
     // this to configure its tunnel interface. RFC 7296 §2.19: after AUTH, before
     // SA/TS. When we assign an address we also narrow TSi to that /32.
-    let tsi = match assigned {
-        Some(a) => {
-            let dns = if a.dns.is_empty() { None } else { Some(a.dns[0]) };
-            let cp = Configuration::reply_ipv4(a.ip, None, dns);
+    let assign_ip = tunnel.and_then(|t| t.assign_ipv4);
+    let tsi = match assign_ip {
+        Some(ip) => {
+            let mut cp = Configuration::reply_ipv4(ip, None, None);
+            for d in tunnel.map(|t| t.dns.as_slice()).unwrap_or(&[]) {
+                cp.attrs.push(ConfigAttr::ipv4(config_attr::INTERNAL_IP4_DNS, *d));
+            }
             inner_out.push((PayloadType::Configuration, cp.to_bytes()));
-            TrafficSelectors { selectors: vec![TrafficSelector::ipv4_host(a.ip)] }.to_bytes()
+            TrafficSelectors { selectors: vec![TrafficSelector::ipv4_host(ip)] }.to_bytes()
         }
         None => full_tunnel_ts(),
     };
+    let tsr = match tunnel {
+        Some(t) if !t.remote_ts.is_empty() => TrafficSelectors {
+            selectors: t
+                .remote_ts
+                .iter()
+                .map(|(a, b)| {
+                    let mut ts = TrafficSelector::ipv4_host(*a);
+                    ts.end_addr = b.octets().to_vec();
+                    ts
+                })
+                .collect(),
+        }
+        .to_bytes(),
+        _ => full_tunnel_ts(),
+    };
     inner_out.push((PayloadType::SecurityAssociation, esp_offer(child_spi).to_bytes()));
     inner_out.push((PayloadType::TrafficSelectorInitiator, tsi));
-    inner_out.push((PayloadType::TrafficSelectorResponder, full_tunnel_ts()));
+    inner_out.push((PayloadType::TrafficSelectorResponder, tsr));
     // Advertise MOBIKE so the client migrates the SA across network changes instead
     // of reconnecting (RFC 4555).
     inner_out.push((PayloadType::Notify, crate::ikev2::mobike::mobike_supported().to_bytes()));
@@ -448,6 +525,16 @@ pub fn initiator_verify_auth(
     response: &[u8],
     cfg: &AuthConfig,
 ) -> Result<(Identification, u32, Option<Ipv4Addr>), IkeError> {
+    let (id, spi, tunnel) = initiator_verify_auth_with_config(sa, response, cfg)?;
+    Ok((id, spi, tunnel.assigned_ipv4))
+}
+
+/// Like [`initiator_verify_auth`] but also returns the CP DNS servers and TSr.
+pub fn initiator_verify_auth_with_config(
+    sa: &CompletedSaInit,
+    response: &[u8],
+    cfg: &AuthConfig,
+) -> Result<(Identification, u32, TunnelConfig), IkeError> {
     // The responder encrypts with SK_er.
     let (first, inner) = open_encrypted_gcm(response, &sa.keys.sk_er)?;
     let got = parse_auth_inner(first, &inner)?;
@@ -455,7 +542,7 @@ pub fn initiator_verify_auth(
     let octets = responder_signed_octets(&sa.resp_message, &sa.ni, &sa.keys.sk_pr, &got.id_body);
     verify_peer_auth(cfg, &got, &octets)?;
     let peer_child_spi = got.child_spi.ok_or(IkeError::MissingPayload("SA"))?;
-    Ok((Identification::parse(&got.id_body)?, peer_child_spi, got.assigned_ip4))
+    Ok((Identification::parse(&got.id_body)?, peer_child_spi, got.tunnel))
 }
 
 #[cfg(test)]

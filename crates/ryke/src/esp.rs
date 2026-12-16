@@ -13,6 +13,8 @@
 //! bytes of the 36-byte AES-GCM key), and the IV is the packet's sequence number
 //! (unique per key, as GCM requires).
 
+use std::sync::Mutex;
+
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 
@@ -40,6 +42,40 @@ pub struct EspSa {
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
     seq: u32,
+    /// Receive-side anti-replay window (RFC 4303 §3.4.3).
+    replay: Mutex<ReplayWindow>,
+}
+
+/// 64-wide sliding window: `top` is the highest accepted sequence, bit i of
+/// `bitmap` marks `top - i` as received.
+#[derive(Default)]
+struct ReplayWindow {
+    top: u32,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    fn check(&self, seq: u32) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if seq > self.top {
+            return true;
+        }
+        let diff = self.top - seq;
+        diff < 64 && self.bitmap & (1u64 << diff) == 0
+    }
+
+    fn record(&mut self, seq: u32) {
+        if seq > self.top {
+            let shift = seq - self.top;
+            self.bitmap = if shift >= 64 { 0 } else { self.bitmap << shift };
+            self.bitmap |= 1;
+            self.top = seq;
+        } else {
+            self.bitmap |= 1u64 << (self.top - seq);
+        }
+    }
 }
 
 impl EspSa {
@@ -53,7 +89,7 @@ impl EspSa {
         key.copy_from_slice(&key_material[..KEY_LEN]);
         let mut salt = [0u8; SALT_LEN];
         salt.copy_from_slice(&key_material[KEY_LEN..]);
-        Ok(EspSa { spi, key, salt, seq: 0 })
+        Ok(EspSa { spi, key, salt, seq: 0, replay: Mutex::new(ReplayWindow::default()) })
     }
 
     pub fn spi(&self) -> u32 {
@@ -121,6 +157,10 @@ impl EspSa {
         if spi != self.spi {
             return Err(IkeError::Crypto("ESP SPI does not match this SA"));
         }
+        let seq = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        if !self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(seq) {
+            return Err(IkeError::Crypto("ESP replayed or out-of-window sequence number"));
+        }
         let iv: [u8; IV_LEN] = packet[8..16].try_into().unwrap();
         let ct_and_tag = &packet[16..];
 
@@ -131,6 +171,15 @@ impl EspSa {
             .cipher()
             .decrypt(Nonce::from_slice(&self.nonce(&iv)), Payload { msg: ct_and_tag, aad: &aad })
             .map_err(|_| IkeError::BadIntegrity)?;
+
+        // ICV verified: record the sequence number (re-check under the lock).
+        {
+            let mut w = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+            if !w.check(seq) {
+                return Err(IkeError::Crypto("ESP replayed or out-of-window sequence number"));
+            }
+            w.record(seq);
+        }
 
         // Trailer: [ … | padding(pad_len) | pad_len | next_header ].
         if plaintext.len() < 2 {

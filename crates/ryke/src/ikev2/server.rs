@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::entropy::Entropy;
 use crate::esp::ChildSa;
 use crate::ikev2::exchange::{responder_respond, CompletedSaInit, LocalSecret};
-use crate::ikev2::ike_auth::{self, AuthConfig};
+use crate::ikev2::ike_auth::{self, AuthConfig, ServerTunnelConfig};
 use crate::ikev2::message::{ExchangeType, IkeHeader};
 use crate::ikev2::payload::Identification;
 use crate::role::Role;
@@ -40,9 +40,15 @@ pub struct Server<E> {
     auth: AuthConfig,
     sessions: HashMap<(u64, u64), CompletedSaInit>,
     children: HashMap<(u64, u64), ChildSa>,
+    tunnel: ServerTunnelConfig,
 }
 
 impl<E: Entropy> Server<E> {
+    /// Set the tunnel configuration (virtual IP, DNS, TSr) returned to clients.
+    pub fn set_tunnel_config(&mut self, cfg: ServerTunnelConfig) {
+        self.tunnel = cfg;
+    }
+
     pub fn bind(addr: impl ToSocketAddrs, entropy: E, auth: AuthConfig) -> io::Result<Self> {
         Ok(Self {
             transport: UdpTransport::bind(addr)?,
@@ -50,6 +56,7 @@ impl<E: Entropy> Server<E> {
             auth,
             sessions: HashMap::new(),
             children: HashMap::new(),
+            tunnel: ServerTunnelConfig::default(),
         })
     }
 
@@ -100,7 +107,7 @@ impl<E: Entropy> Server<E> {
                 let mut iv = [0u8; 8];
                 self.entropy.fill(&mut iv);
                 let (response, peer_id, peer_child_spi) =
-                    ike_auth::responder_process_auth(&sa, &data, &self.auth, child_spi, &iv, None)?;
+                    ike_auth::responder_process_auth_with_config(&sa, &data, &self.auth, child_spi, &iv, Some(&self.tunnel))?;
                 self.transport.send_to(&response, from)?;
                 let child = ChildSa::derive(&sa.keys.sk_d, &sa.ni, &sa.nr, Role::Responder, child_spi, peer_child_spi);
                 self.children.insert(key, child);

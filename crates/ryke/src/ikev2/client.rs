@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::entropy::Entropy;
 use crate::esp::ChildSa;
 use crate::ikev2::exchange::{default_offer, initiator_complete, initiator_request, CompletedSaInit, LocalSecret};
-use crate::ikev2::ike_auth::{self, AuthConfig};
+use crate::ikev2::ike_auth::{self, AuthConfig, TunnelConfig};
 use crate::ikev2::payload::Identification;
 use crate::role::Role;
 use crate::transport::{DriverError, UdpTransport};
@@ -60,6 +60,37 @@ impl<E: Entropy> Client<E> {
         self.transport.send_to(&request, server)?;
         let (response, _from) = self.transport.recv_from()?;
         Ok(ike_auth::initiator_verify_auth(sa, &response, cfg)?)
+    }
+
+    /// Like [`Client::authenticate`] but also returns the DNS servers and TSr
+    /// ranges parsed from the responder's `IKE_AUTH` response.
+    pub fn authenticate_with_config(
+        &mut self,
+        server: SocketAddr,
+        sa: &CompletedSaInit,
+        cfg: &AuthConfig,
+        child_spi: u32,
+    ) -> Result<(Identification, u32, TunnelConfig), DriverError> {
+        let mut iv = [0u8; 8];
+        self.entropy.fill(&mut iv);
+        let request = ike_auth::initiator_auth_request(sa, cfg, child_spi, &iv)?;
+        self.transport.send_to(&request, server)?;
+        let (response, _from) = self.transport.recv_from()?;
+        Ok(ike_auth::initiator_verify_auth_with_config(sa, &response, cfg)?)
+    }
+
+    /// Full handshake like [`Client::connect`], returning the full
+    /// [`TunnelConfig`] (assigned IPv4, DNS list, TSr) the responder sent.
+    pub fn connect_with_config(
+        &mut self,
+        server: SocketAddr,
+        cfg: &AuthConfig,
+        child_spi: u32,
+    ) -> Result<(CompletedSaInit, Identification, ChildSa, TunnelConfig), DriverError> {
+        let sa = self.sa_init(server)?;
+        let (peer, peer_child_spi, tunnel) = self.authenticate_with_config(server, &sa, cfg, child_spi)?;
+        let child = ChildSa::derive(&sa.keys.sk_d, &sa.ni, &sa.nr, Role::Initiator, child_spi, peer_child_spi);
+        Ok((sa, peer, child, tunnel))
     }
 
     /// Full handshake: `IKE_SA_INIT` then `IKE_AUTH`. Returns the established IKE
