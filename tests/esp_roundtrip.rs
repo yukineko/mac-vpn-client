@@ -15,7 +15,8 @@ const ESP_HDR_IV: usize = 16;
 fn ipv4_checksum(hdr: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for c in hdr.chunks(2) {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+        let lo = if c.len() == 2 { c[1] } else { 0 }; // RFC 1071: pad odd tail with zero
+        sum += u32::from(u16::from_be_bytes([c[0], lo]));
     }
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
