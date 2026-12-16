@@ -188,7 +188,7 @@ fn out_of_order_within_window_is_accepted() {
     f.open_err(20, "replay inside window");
     f.open_ok(N); // jumps the window forward
     f.open_ok(N - 1);
-    f.open_ok(N - 30);
+    f.open_ok(N - 29); // 41: inside the window and not opened before (40 was)
     f.open_err(N - 1, "replay inside window");
 }
 
