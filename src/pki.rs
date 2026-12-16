@@ -83,6 +83,33 @@ impl Ca {
 
     pub fn issue(&self, dns_name: &str, not_before: u64, not_after: u64) -> Leaf {
         let (key, n) = next_key(dns_name);
+        let cert_der = self.issue_spki(dns_name, not_before, not_after, spki_of(&key), n);
+        Leaf { cert_der, dns_name: dns_name.to_string(), key }
+    }
+
+    /// Issue a leaf certificate (DER) for a caller-supplied public key.
+    pub fn issue_for_public_key(
+        &self,
+        dns_name: &str,
+        not_before: u64,
+        not_after: u64,
+        public_key: &p256::ecdsa::VerifyingKey,
+    ) -> Vec<u8> {
+        let der = p256::pkcs8::EncodePublicKey::to_public_key_der(public_key).expect("spki");
+        let spki = <SubjectPublicKeyInfoOwned as der::Decode>::from_der(der.as_bytes())
+            .expect("spki decode");
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        self.issue_spki(dns_name, not_before, not_after, spki, n)
+    }
+
+    fn issue_spki(
+        &self,
+        dns_name: &str,
+        not_before: u64,
+        not_after: u64,
+        spki: SubjectPublicKeyInfoOwned,
+        n: u64,
+    ) -> Vec<u8> {
         let subject = Name::from_str(&format!("CN={dns_name}")).expect("name");
         let profile = Profile::Leaf {
             issuer: self.name.clone(),
@@ -94,7 +121,7 @@ impl Ca {
             SerialNumber::from(1000 + n as u32),
             validity(not_before, not_after),
             subject,
-            spki_of(&key),
+            spki,
             &self.key,
         )
         .expect("builder");
@@ -103,7 +130,7 @@ impl Ca {
         )]);
         b.add_extension(&san).expect("san");
         let cert = b.build::<DerSignature>().expect("build leaf");
-        Leaf { cert_der: cert.to_der().expect("der"), dns_name: dns_name.to_string(), key }
+        cert.to_der().expect("der")
     }
 }
 
