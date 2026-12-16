@@ -1,0 +1,17 @@
+{
+  "decision": "ratify",
+  "author": "claude-opus-5-5 (main session, spec author)",
+  "verifier": "condukt:condukt-verifier subagent (2 rounds, separate context)",
+  "rationale": "参考実装のスコープで R1-R5 がフォーク ryke と既存 target から実装・検査可能であることを検証者が確認した。Server 側 Tunnel を作れない問題(F1)を Server::into_transport / peer_addr の追加で解消し、ヘッダ整合を sizeof から全フィールド offsetof と型付き関数ポインタ代入(C 側・Rust 側)に強化、失敗時の *out_session の番兵検査、両 DER の事前解析、Swift 版の SE トークン確認、truncated の検査、入れ子ビルドのパス取得法を acceptance に入れた。最終ラウンドは ratify 可、残った軽微な指摘(Rust 側シグネチャ照合)も反映した。",
+  "findings": [
+    {"id": "F1", "claim": "Server 側 Tunnel を今のフォーク API では作れない", "evidence_quote": "crates/ryke/src/ikev2/server.rs:38 「transport: UdpTransport,」(private、getter なし)", "status": "CONFIRMED", "resolution": "A2 と R1 に Server::into_transport と Server::peer_addr(spi_i, spi_r) を追加、Established は不変"},
+    {"id": "F2", "claim": "sizeof 比較ではフィールド順の誤りを検出できない", "evidence_quote": "R3 acceptance(修正前)「sizeof(RykeConnectParams) と sizeof(RykeTunnelInfo) が、Rust 側 std::mem::size_of と一致する。」", "status": "CONFIRMED", "resolution": "全フィールドの offsetof / offset_of!、#[repr(C)]、C 側と Rust 側で型付き関数ポインタへ代入"},
+    {"id": "F3", "claim": "*out_session が NULL のままの検査は NULL 初期化だと無意味", "evidence_quote": "R2 acceptance(修正前)「out_session 指定時は *out_session が NULL のまま」", "status": "CONFIRMED", "resolution": "失敗時に NULL を書く規約と番兵値初期化"},
+    {"id": "F4", "claim": "壊れた DER の対象が曖昧で CA 側は ryke が黙って捨てる", "evidence_quote": "crates/ryke/src/ikev2/ike_auth.rs:329 「cas.iter().filter_map(|ca| crate::ikev2::sign::ca_key_hash(ca).ok())」", "status": "CONFIRMED", "resolution": "client_chain_der と ca_der をそれぞれ検査、FFI 側で x509-cert 事前解析"},
+    {"id": "F5", "claim": "R4 の SPKI 一致は循環", "evidence_quote": "R4 acceptance「SPKI の公開鍵が Swift の出した公開鍵と一致する」", "status": "CONFIRMED", "resolution": "根拠は署名検証、kSecAttrTokenID が com.apple.setoken であることとソースの確認を追加"},
+    {"id": "F6", "claim": "許容リスト不変を確かめるコマンドが無い", "evidence_quote": "tests/license.rs:6 「use ryke_eval::license::allowed;」", "status": "CONFIRMED", "resolution": "R5 にコードレビューで git diff c07db1b -- Cargo.toml Cargo.lock src/license.rs"},
+    {"id": "F7", "claim": "C-unwind と catch_unwind の整合", "evidence_quote": "A6「unsafe extern \"C-unwind\" fn」", "status": "REFUTED", "refutation_evidence": "extern \"C\" で宣言すれば abort でテスト失敗、偽 PASS にならない。rust-version 1.85"},
+    {"id": "F8", "claim": "入れ子ビルドのパス・リンク指定が固定されていない", "evidence_quote": "R3 acceptance(修正前)「cargo build --lib で作った staticlib」", "status": "UNVERIFIED", "resolution": "env!(\"CARGO\")、--message-format=json、--print native-static-libs、module-cache-path、A4 を RED のまま報告に整合"},
+    {"id": "F9", "claim": "truncated が検査されない", "evidence_quote": "R1 acceptance「*_truncated は偽」", "status": "CONFIRMED", "resolution": "DNS 5 件・経路 17 範囲で truncated を検査"}
+  ]
+}

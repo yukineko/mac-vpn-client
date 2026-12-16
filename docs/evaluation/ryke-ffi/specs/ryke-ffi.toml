@@ -1,0 +1,158 @@
+[spec]
+id = "ryke-ffi"
+title = "Swift から呼べる C ABI 層の参考実装"
+status = "draft"
+provenance_commit = "c07db1b"
+date = "2026-12-16"
+canon = []
+
+[[requirement]]
+id = "R1"
+assumptions = ["A1", "A2", "A7", "A8"]
+statement = "ryke_vpn_connect で loopback のフォーク Server に接続すると、IKE と同じ UDP ソケットで ESP を送受信するセッションと設定値どおりの RykeTunnelInfo が得られ、send/recv/timeout/buffer 不足が仕様どおり動く。"
+acceptance = [
+    '`cargo test --test ffi_session` が exit 0 になる。テストは `ryke_eval::ffi` の extern "C" 関数を unsafe で直接呼ぶ。',
+    "p256 ソフトウェア鍵の署名コールバックで、仮想 IP・DNS 2 件・経路 2 範囲を設定した別スレッドの Server に ryke_vpn_connect すると戻り値が RYKE_OK(0)。RykeTunnelInfo の has_ipv4/ipv4/dns_count/dns/route_count/routes が設定値とすべて一致し、*_truncated は偽。",
+    "ryke_vpn_send(IPv4 パケット)を Server 側 Tunnel(Established の SPI で take_child した ChildSa、`Server::into_transport(self)` で取り出した Server の IKE ソケット、peer = `Server::peer_addr(spi_i, spi_r)` が返す IKE の送信元アドレス)の recv で受けると、内側パケットが送信バイト列と一致し next header が 4。",
+    "Server 側 Tunnel::send(pkt, 4) したパケットを ryke_vpn_recv で受けると RYKE_OK で、out_len と buf の内容が pkt と一致する。",
+    "Server から何も送らずに ryke_vpn_recv(timeout_ms=N) を呼ぶと RYKE_ERR_TIMEOUT(-5) が返る。経過時間は N ms 以上で、N に対して過大でない上限(テストで定義)以内。",
+    "pkt 長より小さい cap で ryke_vpn_recv を呼ぶと RYKE_ERR_BUFFER(-4) が返り、*out_len に pkt 長が入る。続けて十分な cap で呼ぶと、同じパケットが RYKE_OK で返る。",
+    "最後に ryke_vpn_free(session) を呼んでもテストがクラッシュしない。",
+    "Server に DNS 5 件・経路 17 範囲を設定した別の接続では RYKE_OK で、dns_count == 4・route_count == 16、dns_truncated と routes_truncated が真、先頭 4 件・16 範囲が設定順に一致する。",
+]
+canon = [
+    "crates/ryke/src/tunnel.rs:27 「pub fn new(sa: ChildSa, transport: UdpTransport, peer: SocketAddr) -> Self」",
+    "crates/ryke/src/tunnel.rs:41 「pub fn send(&mut self, inner: &[u8], next_header: u8) -> Result<(), DriverError>」",
+    "crates/ryke/src/tunnel.rs:49 「pub fn recv(&mut self) -> Result<(Vec<u8>, u8), DriverError>」",
+    "crates/ryke/src/ikev2/client.rs:89 「) -> Result<(CompletedSaInit, Identification, ChildSa, TunnelConfig), DriverError> {」",
+    "crates/ryke/src/ikev2/server.rs:83 「pub fn take_child(&mut self, spi_i: u64, spi_r: u64) -> Option<ChildSa>」",
+    "docs/DESIGN.md:22 「packetFlow  <-> FFI <-> Rust IKEv2/ESP」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R2"
+assumptions = ["A1", "A6", "A7"]
+statement = "FFI 層は、不正引数・署名失敗・相手 SAN 不一致・panic を所定の状態コードで返し、プロセスを落とさない。needs_rotation と build_csr も仕様どおり動く。"
+acceptance = [
+    "`cargo test --test ffi_errors` が exit 0 になる。",
+    "params が NULL、out_session が NULL、server が不正文字列、client_chain_der が壊れている、ca_der が壊れている、のそれぞれで ryke_vpn_connect が RYKE_ERR_ARG(-1) を返す。DER は FFI 側で x509-cert により事前に解析して検査する(ryke は壊れた CA を黙って捨てるため)。規約: 失敗時は out_session が非 NULL なら *out_session に NULL を書く。テストは *out_session を NULL 以外の番兵値で初期化し、失敗後に NULL になっていることを確かめる。",
+    "署名コールバックが非 0 を返すと ryke_vpn_connect が RYKE_ERR_SIGNER(-3) を返し、*out_session は NULL(番兵値から書き換わる)でセッションは作られない。",
+    "Server の SAN が server_id_dns と異なると ryke_vpn_connect が RYKE_ERR_IKE(-2) を返す。",
+    "ryke_vpn_free(NULL) は何もせず、クラッシュしない。",
+    "ryke_vpn_needs_rotation(not_after = T+4h, now = T+3h29m) == 0、now = T+3h30m で == 1。",
+    "ryke_vpn_build_csr は、cap 不足なら RYKE_ERR_BUFFER を返し *out_len に必要長を書く。必要長の cap なら RYKE_OK で、出力が x509-cert で CertReq として解析できる。CN と SAN(dns)が引数と一致し、SPKI から作った鍵で署名検証が Ok になる。",
+    "コールバック内で panic するテスト用署名器を渡した ryke_vpn_connect と ryke_vpn_build_csr が、RYKE_ERR_PANIC(-6) または RYKE_ERR_SIGNER(-3) を返す。テストプロセスは abort せず、後続の assert が実行される。",
+]
+canon = [
+    "docs/evaluation/ryke-client-core/test-contract.md:37 「pub fn needs_rotation(not_after: u64, now: u64) -> bool;」",
+    "docs/evaluation/ryke-client-core/test-contract.md:45 「pub fn build_csr(signer: &dyn ryke::ExternalSigner, public_key: &p256::ecdsa::VerifyingKey,」",
+    "crates/ryke/src/ikev2/ike_auth.rs:50 「Cert { cas: Vec<Vec<u8>>, expected_dns: Option<String>, now_unix: u64 },」",
+    "crates/ryke/src/ikev2/ike_auth.rs:40 「Cert { key: SigningKey, chain: Vec<Vec<u8>> },」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R3"
+assumptions = ["A1", "A3"]
+statement = "手書き C ヘッダ include/ryke_vpn.h が Rust 側の構造体サイズ・状態コードと一致し、C から staticlib をリンクして呼べる。"
+acceptance = [
+    "`cargo test --test c_header` が exit 0 になる。テストは `cargo build --lib` で作った staticlib(libryke_eval.a)と tests/c/smoke.c(include/ryke_vpn.h を include)を `cc` でコンパイルし、macOS の必要フレームワークとリンクして実行する。",
+    "smoke の出力する sizeof(RykeConnectParams) と sizeof(RykeTunnelInfo)、および両構造体の全フィールドの offsetof が、Rust 側の std::mem::size_of と std::mem::offset_of! と一致する(Rust 側の構造体は #[repr(C)])。",
+    "smoke.c は全 FFI 関数を、ヘッダの型どおりの関数ポインタ変数に代入してコンパイルが通る(シグネチャの取り違えを型で検出する)。Rust テスト側も全 FFI 関数を、ヘッダの宣言を書き写した `unsafe extern \"C\" fn(...)` 型の変数に代入してコンパイルが通る。",
+    "入れ子の cargo は env!(\"CARGO\") で呼び、staticlib のパスは --message-format=json の出力から得る。リンク指定は --print native-static-libs で得る。中間生成物は target/ 以下に置く。",
+    "RYKE_OK、RYKE_ERR_ARG、RYKE_ERR_IKE、RYKE_ERR_SIGNER、RYKE_ERR_BUFFER、RYKE_ERR_TIMEOUT、RYKE_ERR_PANIC の値が、それぞれ 0、-1、-2、-3、-4、-5、-6 で、ffi の定数と一致する。",
+    "smoke が ryke_vpn_needs_rotation の境界(T+3h29m→0、T+3h30m→1)、ryke_vpn_connect(NULL,…) == RYKE_ERR_ARG、ryke_vpn_free(NULL) の無害性を確認し、exit 0 で終わる。",
+    "中間生成物は target/ 以下にだけ置き、リポジトリ追跡ファイルを汚さない。",
+]
+canon = ["docs/DESIGN.md:13 「| 実装方式 | NetworkExtension (NEPacketTunnelProvider) + Rust の IKEv2/ESP 実装(FFI) |」"]
+falsifiable = true
+
+[[requirement]]
+id = "R4"
+assumptions = ["A1", "A4"]
+platforms = ["macos"]
+statement = "Swift から Secure Enclave 鍵の署名コールバックで ryke_vpn_build_csr を呼べ、得られた CSR が Swift 出力の公開鍵と整合する。"
+acceptance = [
+    "`cargo test --test swift_smoke` が exit 0 になる。テストは staticlib を作り、`swiftc -import-objc-header include/ryke_vpn.h tests/swift/smoke.swift` で libryke_eval.a とリンクして実行する。module cache は target/ 以下に置く。",
+    "smoke.swift は kSecAttrTokenIDSecureEnclave の一時鍵(永続化しない)を作り、@convention(c) の署名コールバック(SecKeyCreateSignature、ecdsaSignatureDigestX962SHA256)で ryke_vpn_build_csr を呼ぶ。公開鍵(SEC1 非圧縮)と CSR の DER を hex で標準出力に出す。",
+    "Rust テストが CSR を解析し、SPKI の公開鍵が Swift の出した公開鍵と一致する。その鍵で CSR の署名検証が Ok になる(コールバックが実際にその秘密鍵で署名したことの確認。SPKI 一致は入力コピーでも成り立つので単独では根拠にしない)。",
+    "smoke.swift は生成した鍵の属性から kSecAttrTokenID を読み出して標準出力に出し、Rust テストがそれが Secure Enclave のトークン ID(com.apple.setoken)であることを確かめる。テストはソースに kSecAttrTokenIDSecureEnclave が含まれることも確かめる。",
+    "Secure Enclave が使えず smoke が非 0 で終了した場合、テストは skip ではなく fail する。",
+]
+canon = [
+    "docs/DESIGN.md:22 「packetFlow  <-> FFI <-> Rust IKEv2/ESP」",
+    "docs/evaluation/ryke-client-core/test-contract.md:45 「pub fn build_csr(signer: &dyn ryke::ExternalSigner, public_key: &p256::ecdsa::VerifyingKey,」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R5"
+assumptions = ["A2", "A5"]
+kind = "guard"
+statement = "既存テストが回帰しない。FFI 追加で新しい依存を増やさない。"
+acceptance = [
+    "`cargo test --test license --test cert_handshake --test esp_roundtrip --test cert_expiry --test report --test fork --test external_signer --test secure_enclave --test anti_replay --test tunnel_config --test rotation --test csr --test csr_secure_enclave` が exit 0 になる。",
+    "Cargo.toml の [dependencies] に新規 crate が増えておらず、tests/license.rs の許容リストが変更されていない。確認はコードレビューで `git diff c07db1b -- Cargo.toml Cargo.lock src/license.rs` を見て行う(Cargo.toml は [lib] crate-type の追加だけ、Cargo.lock に新規 crate なし、src/license.rs は無変更)。",
+]
+canon = [
+    "Cargo.toml [dependencies] ryke / p256 / x509-cert / der / spki / sha2 (現状の依存集合)",
+    "tests/license.rs の allowed() 許容リスト",
+]
+falsifiable = true
+
+[[assumption]]
+id = "A1"
+statement = "参考実装である。NetworkExtension アプリ本体・Xcode プロジェクト・XCFramework 化・iOS・x86_64 クロスビルド・IPv6・非同期 API・複数 CA/中間 CA・既存サーバー相互接続・ECP-256 は範囲外とする。"
+basis = "ユーザー指示 (2026-12-16) と要望の仮定 A1 に従う。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A2"
+statement = "ESP は IKE と同じ UDP ソケットで送受信する。そのためフォークに `Client::into_transport(self) -> UdpTransport`、テスト相手用に `Server::into_transport(self) -> UdpTransport` と `Server::peer_addr(&self, spi_i: u64, spi_r: u64) -> Option<SocketAddr>`(IKE_AUTH を受けた送信元)を足す。`ServerEvent::Established` のフィールドは変えない(tests/rotation.rs が .. なしで分解しているため)。NAT-T の非 ESP マーカーの扱いはフォークの既存挙動に従う。"
+basis = "tunnel.rs と client.rs は UdpTransport を共有する設計だが、Client から transport を取り出す公開 API が無い。要望が the fork への追加を許可している。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A3"
+statement = "ヘッダは手書きで、cbindgen は使わない。整合は R3 の sizeof と定数の比較で担保する。"
+basis = "要望の設計と仮定 A3。依存を増やさない方針による。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A4"
+statement = "R4 は swiftc と Secure Enclave が sandbox 内で使える前提で書く。swiftc や Secure Enclave が sandbox で使えずテストが失敗した場合、証跡上は RED のまま(GREEN を記録できない)となり、最終報告で「sandbox で計測できなかった」原因を逐語で示す。PASS 扱いにはしない。"
+basis = "要望の仮定 A4。実行環境の可否は事前に確認できない。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A5"
+statement = "新しい依存は追加しない。tests/license.rs の許容リストは維持する。"
+basis = "要望の仮定 A5。Cargo.toml の既存の依存集合に収まる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A6"
+statement = '署名コールバックの型は panic の巻き戻しを許す ABI で宣言する(`unsafe extern "C-unwind" fn`)。C ヘッダ上は通常の関数ポインタと同じ。ryke_vpn_connect と ryke_vpn_build_csr の本体は catch_unwind で包み、panic を RYKE_ERR_PANIC にする。'
+basis = '近年の Rust では、`extern "C"` 関数から panic が抜けると abort する。そのため R2 の「panic でもプロセスが落ちない」は、コールバックの宣言を C-unwind にしないと検証できない。要望は ABI 指定に触れておらず、後から差し替えても害は小さい。'
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A7"
+statement = "ソケットの読み取りタイムアウト (WouldBlock/TimedOut) は RYKE_ERR_TIMEOUT に写像する。ESP の認証失敗・リプレイ・パース失敗は RYKE_ERR_IKE に写像する。署名コールバックの非 0 は RYKE_ERR_SIGNER にする。ryke_vpn_connect の timeout_ms は IKE の各往復の read timeout に使う。"
+basis = "要望は状態コードの意味だけを定め、DriverError からの写像規則を書いていない。直近コミット 319667c で入った anti-replay は、recv が Err を返す形で表れる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A8"
+statement = "ryke_vpn_recv で cap が不足したときは、パケットをセッション内の保留バッファに保持する。次の ryke_vpn_recv 呼び出しは、ソケットを読まずにそのパケットを先に返す。"
+basis = "要望に「パケットはセッションに保持し次の呼び出しで返す」とある。保留中に timeout_ms が尽きる状況は書かれていない。そのため保留があれば即返し、timeout は適用しないと決めた。"
+reversible = true
+blocking = false
