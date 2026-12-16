@@ -55,6 +55,24 @@ fn status_codes_values() {
     assert_eq!(RYKE_MAX_ROUTES, 16);
 }
 
+/// SDK for `cc`: an explicit SDKROOT wins; otherwise the macOS SDK of the developer
+/// directory chosen by `xcode-select`. Without this, `cc` can pick a Command Line Tools
+/// SDK newer than its linker (`ld: tapi error: malformed file ... unknown architecture`).
+fn selected_sdk_root() -> Option<String> {
+    if std::env::var_os("SDKROOT").is_some() {
+        return None;
+    }
+    let dev = Command::new("xcode-select").arg("-p").output().ok()?;
+    let dev = String::from_utf8(dev.stdout).ok()?.trim().to_string();
+    let sdk = Command::new("xcrun")
+        .env("DEVELOPER_DIR", &dev)
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .ok()?;
+    let sdk = String::from_utf8(sdk.stdout).ok()?.trim().to_string();
+    (!sdk.is_empty()).then_some(sdk)
+}
+
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -142,7 +160,11 @@ fn build_and_run_smoke() -> String {
     let exe = out_dir.join("smoke");
     let _ = std::fs::remove_file(&exe);
 
-    let cc = Command::new("cc")
+    let mut cc = Command::new("cc");
+    if let Some(sdk) = selected_sdk_root() {
+        cc.env("SDKROOT", sdk);
+    }
+    let cc = cc
         .current_dir(&root)
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", "include"])
         .arg("tests/c/smoke.c")
