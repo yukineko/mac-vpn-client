@@ -1,0 +1,17 @@
+{
+  "decision": "ratify",
+  "author": "claude-opus-5-5 (main session, spec author)",
+  "verifier": "condukt:condukt-verifier subagent (2 rounds, separate context)",
+  "rationale": "参考実装のスコープで R1-R5 がフォーク ryke と既存 target から実装・検査可能であることを検証者が確認した。open の &self 維持で R5 との矛盾を解消し、anti-replay の境界、証明書切り替えの新旧取り違え・旧証明書での再接続、Server 設定値の素通し、CSR 署名の甘い検証、SE 版 CSR の未実行を acceptance で塞いだ。最終ラウンドの残指摘(SE 版 CSR を CMD に含める、A2 basis の文言)は検証者の提示どおり反映した。",
+  "findings": [
+    {"id": "F1", "claim": "open を &mut self にすると esp_roundtrip.rs がコンパイルできず R5 と矛盾", "evidence_quote": "tests/esp_roundtrip.rs:78 「let (mut client_child, server_child) = handshake();」", "status": "CONFIRMED", "resolution": "open は &self のまま内部可変性でウィンドウを持つと R1 と A2 に明記"},
+    {"id": "F2", "claim": "anti-replay 導入後、既存の改ざんテストは連番重複で拒否され ICV を検査しなくなる", "evidence_quote": "esp_roundtrip.rs:84 の正規 open 後、:86- は ESP_HDR_IV=16 以降だけを反転", "status": "CONFIRMED", "resolution": "R5 に注記し ICV 検査は R1 の「記録せず拒否→正規は Ok」が担う"},
+    {"id": "F3", "claim": "ウィンドウ境界の受理側が曖昧", "evidence_quote": "R1 acceptance(修正前)「63 以内」", "status": "UNVERIFIED", "resolution": "N>=64、N-63 Ok、N-64 Err、N+1 で前進を明記"},
+    {"id": "F4", "claim": "旧証明書での再接続でも R3 が通る", "evidence_quote": "server.rs:30 「Established { spi_i: u64, spi_r: u64, peer_id: Identification }」", "status": "CONFIRMED", "resolution": "新リーフを別 DNS 名で発行し peer_id 一致を assert、Server を T+3h30m で新たに bind"},
+    {"id": "F5", "claim": "新旧 ChildSa の取り違えで R3 が通る", "evidence_quote": "R3 acceptance(修正前)に Server 側 ChildSa の取得方法なし", "status": "UNVERIFIED", "resolution": "新 Established の SPI で take_child、SPI 組の相違、旧 outbound→新 inbound が Err"},
+    {"id": "F6", "claim": "Server が仮想 IP を割り当てない", "evidence_quote": "server.rs:103 「ike_auth::responder_process_auth(&sa, &data, &self.auth, child_spi, &iv, None)?;」", "status": "CONFIRMED", "resolution": "R2 statement に仮想 IP 配線と「応答だけから得る」を追加"},
+    {"id": "F7", "claim": "CSR 署名検証が実装の補助関数で甘くなり得る", "evidence_quote": "R4 acceptance(修正前)「公開鍵で検証できる」", "status": "UNVERIFIED", "resolution": "x509-cert CertReq の SPKI 由来 VerifyingKey で verify、実装の補助関数を使わない"},
+    {"id": "F8", "claim": "新依存のライセンス", "evidence_quote": "Cargo.toml:10 x509-cert builder 既存", "status": "REFUTED", "refutation_evidence": "CSR に必要な crate はすべて既存依存で Apache-2.0/MIT"},
+    {"id": "N1", "claim": "SE 版 CSR テストが CMD で実行されない", "evidence_quote": "R4 acceptance「R4 の CMD にはソフトウェア版 tests/csr.rs だけを使う。」", "status": "CONFIRMED", "resolution": "CMD を cargo test --test csr --test csr_secure_enclave に変更"}
+  ]
+}

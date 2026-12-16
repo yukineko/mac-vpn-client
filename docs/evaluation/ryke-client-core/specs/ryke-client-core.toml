@@ -1,0 +1,138 @@
+[spec]
+id = "ryke-client-core"
+title = "クライアント中核機能の参考実装(anti-replay・構成情報・証明書切り替え・CSR)"
+status = "draft"
+provenance_commit = "3da66ce"
+date = "2026-12-16"
+canon = []
+
+[[requirement]]
+id = "R1"
+assumptions = ["A1", "A2"]
+statement = "フォークの ESP 受信側に RFC 4303 §3.4.3 のスライディングウィンドウ(幅 64 以上)を実装し、重複・ウィンドウ外の古い連番・ICV 不一致のパケットを拒否する。"
+acceptance = [
+    "tests/anti_replay.rs が R2 の正のケースと同じ loopback ハンドシェイクで得た ChildSa を使い、`cargo test --test anti_replay` が成功する。",
+    "同じ連番のパケットを 2 回 open すると、1 回目は Ok で平文が元と一致し、2 回目は Err になる。",
+    "受信済みの最大連番から 64 以上古い連番のパケットは Err になる(最大連番 N を受理した後、連番 N-64 は拒否される)。",
+    "ウィンドウ内(最大連番から 63 以内)の未受信の連番は、順不同で到着しても Ok になり、平文が一致する。",
+    "ICV を改ざんしたパケットは Err になり、その連番は記録されない。同じ連番の正規パケットをその後に open すると Ok になる。",
+    "既存の esp_roundtrip テストが引き続き通る(R5)。そのため `EspSa::open` は `&self` のまま、受信ウィンドウは内部可変性(Cell / Mutex 等)で持つ。",
+    "境界: 連番 N(N >= 64)を受理した後、N-63 は Ok、N-64 は Err。N+1 以降の新しい連番は Ok でウィンドウが進む。",
+]
+canon = [
+    "crates/ryke/src/esp.rs:115 `pub fn open(&self, packet: &[u8]) -> Result<(Vec<u8>, u8), IkeError>`",
+    "docs/evaluation/ryke.md:22 「| anti-replay | 不可 | src/esp.rs:115 | ESP の open は &self で、シーケンス番号のウィンドウを持たない。」",
+    "docs/evaluation/ryke.md:47 「ESP の anti-replay(NEPacketTunnelProvider は ESP を処理しないので、ユーザー空間 ESP 側で実装が要る)」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R2"
+assumptions = ["A1", "A4"]
+statement = "Client が IKE_AUTH 応答の CP(INTERNAL_IP4_ADDRESS、INTERNAL_IP4_DNS)と TSr を構造体で返す API を追加し、テスト用に Server が返す仮想 IP・DNS(複数)・TSr を設定できるようにする(現状 server.rs:103 は responder_process_auth に None を渡し仮想 IP を割り当てないので、その配線も含む)。既存の Client::connect のシグネチャは変えない。Client 側の値は受信した IKE_AUTH 応答だけから得る。"
+acceptance = [
+    "`cargo test --test tunnel_config` が成功する。",
+    "Server に仮想 IP、DNS 2 件、TSr 2 範囲(10.0.0.0/8 と 192.168.100.0/24 に相当する開始・終了アドレス)を設定して loopback で接続すると、新 API の戻り値の仮想 IP、DNS 2 件(順序込み)、TSr の 2 範囲(IPv4 の開始・終了アドレス)が設定値とすべて一致する。",
+    "Server を既定設定にすると、新 API の TSr が 0.0.0.0 から 255.255.255.255 の 1 範囲として返る。",
+    "既存の `Client::connect` のシグネチャ `(CompletedSaInit, Identification, ChildSa, Option<Ipv4Addr>)` が変わらず、既存呼び出しのテストがコンパイルして通る(R5)。",
+    "新 API は CP の DNS と TSr を捨てずに保持する(Server が CP に載せる DNS は現状 `a.dns[0]` の 1 件だけなので、2 件を載せるよう拡張される)。",
+]
+canon = [
+    "crates/ryke/src/ikev2/ike_auth.rs:385 `inner_out.push((PayloadType::TrafficSelectorResponder, full_tunnel_ts()));`",
+    "crates/ryke/src/ikev2/ike_auth.rs:376 `let dns = if a.dns.is_empty() { None } else { Some(a.dns[0]) };`",
+    "crates/ryke/src/ikev2/client.rs:74 `) -> Result<(CompletedSaInit, Identification, ChildSa, Option<Ipv4Addr>), DriverError> {`",
+    "docs/evaluation/ryke.md:24 「イニシエータの Client::connect が返すのは仮想 IPv4(Option<Ipv4Addr>)だけで、DNS は返さない。」",
+    "docs/DESIGN.md:23 「setTunnelNetworkSettings: 仮想 IP / includedRoutes / DNS」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R3"
+assumptions = ["A1", "A3"]
+statement = "`ryke_eval::rotation` に、証明書の notAfter と現在時刻から切り替え要否を判定する関数(期限の 30 分前から true)と、新しい鍵・証明書で新しい IKE SA を確立して新しい ChildSa を返す処理を置く。"
+acceptance = [
+    "`cargo test --test rotation` が成功する。",
+    "判定関数は、notAfter が T+4h のとき、現在時刻 T+3h29m で false、T+3h30m で true、notAfter(T+4h)以降(T+4h、T+5h)でも true を返す。",
+    "loopback で、旧リーフ(notBefore T、notAfter T+4h)で接続済みの状態から、Server の now を T+3h30m として新リーフ(T+3h から T+7h)で切り替えると、新しい IKE SA が確立し Server 側が `ServerEvent::Established` を返す。",
+    "新 ChildSa でパケットが往復する(seal した平文が open 後に一致する)。",
+    "切り替え直後は旧 ChildSa でもパケットが往復する(旧 SA の破棄は処理側で行わない)。",
+    "新リーフは旧リーフと異なる DNS 名で発行し、切り替え時の Server の `ServerEvent::Established { peer_id }` が新リーフの名前と一致することを assert する(旧証明書での再接続では通らない)。Server の now は AuthConfig で bind 時に渡すので、T+3h30m の Server を新たに bind する。",
+    "新しい Server 側 ChildSa は新しい Established の SPI で `take_child(spi_i, spi_r)` して得る。新旧の SPI の組が異なり、旧 Client outbound で seal したパケットを新 Server inbound で open すると Err になることを assert する。",
+]
+canon = [
+    "docs/DESIGN.md:10 「| 認証 | 短期クライアント証明書(有効期間 4 時間)+ TOTP |」",
+    "docs/DESIGN.md:25 「Secure Enclave 端末鍵 + 4 時間証明書の更新」",
+    "docs/evaluation/ryke.md:47 「再認証の切り替え手順」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R4"
+assumptions = ["A1", "A5"]
+statement = "`ryke_eval::csr` に、`&dyn ryke::ExternalSigner`、公開鍵(p256 VerifyingKey)、CN、SAN の DNS 名から PKCS#10 CSR(DER、ecdsa-with-SHA256)を作る関数を置く。"
+acceptance = [
+    "`cargo test --test csr --test csr_secure_enclave` が成功する。",
+    "ソフトウェア署名器(ExternalSigner 実装)で作った CSR の DER を x509-cert で解析でき、署名アルゴリズム OID が ecdsa-with-SHA256(1.2.840.10045.4.3.2)である。",
+    "解析結果の subject CN、extensionRequest の SAN dNSName、公開鍵(SPKI)が入力と一致する。",
+    "CSR の署名が、CertificationRequestInfo の DER に対して公開鍵で検証できる。",
+    "macOS では `ryke_eval::secure_enclave::SecureEnclaveSigner` を `&dyn ExternalSigner` として渡して同じ検査が通る。Secure Enclave が使えない環境ではスキップせず失敗する(既存 R3 の方針に従う)。SE 版は `#![cfg(target_os = \"macos\")]` の別テストファイル tests/csr_secure_enclave.rs に置き、R4 の CMD は `cargo test --test csr --test csr_secure_enclave` で両方を実行する(証跡は macOS で取る)。",
+    "CSR の署名検証はテスト側で行い実装の補助関数を使わない: CSR を x509-cert の CertReq として解析し、その SPKI から作った p256::ecdsa::VerifyingKey で `signature::Verifier::verify(&csr.info.to_der(), &Signature::from_der(csr.signature.raw_bytes()))` が Ok。",
+    "CSR のために新しい依存を追加しない(x509-cert の builder、p256、der、spki、sha2 は既存)。",
+]
+canon = [
+    "docs/DESIGN.md:25 「Secure Enclave 端末鍵 + 4 時間証明書の更新」",
+    "docs/evaluation/ryke-external-signer/specs/ryke-external-signer.toml:32 「`pub trait ExternalSigner: Send + Sync`(P-256 の SHA-256 ダイジェスト 32 バイトを受け取り X9.62 DER 署名を返す)」",
+    "docs/evaluation/ryke-external-signer/req.md:23 「`ryke_eval::secure_enclave::SecureEnclaveSigner`(Security framework を使い、Secure Enclave 上に永続化しない一時的な P-256 鍵を作り、ExternalSigner を実装する。公開鍵を SEC1 非圧縮で取り出せる)」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R5"
+assumptions = ["A2", "A5"]
+kind = "guard"
+statement = "回帰ガード: 既存テストがすべて通る。"
+acceptance = [
+    "`cargo test --test license --test cert_handshake --test esp_roundtrip --test cert_expiry --test report --test fork --test external_signer --test secure_enclave` が成功する。",
+    "R1 から R4 の追加依存(x509-cert 等)が tests/license.rs の許容リストを満たし、license テストが落ちない。",
+    "注: anti-replay 導入後、esp_roundtrip の改ざんテストは同じ連番の再受信として先に拒否されるため ICV 検査の回帰ガードにならない。ICV 検査は R1 の「改ざんパケットは連番を記録せず拒否し、その後の正規パケットは Ok」が担う。",
+]
+canon = [
+    "tests/license.rs:6 `use ryke_eval::license::allowed;`",
+    "docs/evaluation/ryke-external-signer/req.md:24 「`cargo test --test secure_enclave`」",
+]
+falsifiable = true
+
+[[assumption]]
+id = "A1"
+statement = "参考実装として、IPv6、拡張シーケンス番号(ESN)、旧 SA の DELETE 送信、発行 API への送信、ECP-256、既存サーバー相互接続、NetworkExtension 本体は範囲外とする。"
+basis = "ユーザー指示(2026-12-16、前ランの参考実装方針の継続)による。canon に範囲の記述は無く、後から追加しても害が小さい。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A2"
+statement = "anti-replay のウィンドウ幅は 64 とする。EspSa の open は &self のまま、受信ウィンドウを内部可変性で持つ(既存 tests/esp_roundtrip.rs:78 が server_child を mut なしで束縛して open を呼ぶため)。"
+basis = "RFC 4303 の推奨最小値に倣った。評価レポート docs/evaluation/ryke.md:22 は「受信側で自前のウィンドウ(&mut な状態)を足す必要がある」としており、受信側に状態が要る点と整合する。内部可変性で &self を保つ。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A3"
+statement = "証明書切り替えの余裕は 30 分固定とし(4 時間証明書に対して)、設定可能化は範囲外とする。"
+basis = "canon は 4 時間証明書の更新を述べるだけで、切り替え時刻の閾値を決めていない。ユーザー要望の値を採用した。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A4"
+statement = "TSr は IPv4 の開始・終了アドレスの範囲で表し、includedRoutes への変換は呼び出し側とする。新 API の名前と型名は実装側が決める。"
+basis = "canon は includedRoutes を使うと述べるだけで、TS からの変換責務や API 名は決めていない。既存の TrafficSelector が IPv4 範囲を保持するのに倣った。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A5"
+statement = "新しい依存は tests/license.rs の許容リストを満たすものに限る。"
+basis = "許容リストの中身は license.rs の `allowed()` が決めており、要望はそれを満たすこと以外に依存を指定していない。満たせない依存は採用しない。"
+reversible = true
+blocking = false
