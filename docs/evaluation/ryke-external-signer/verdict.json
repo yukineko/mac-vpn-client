@@ -1,0 +1,22 @@
+{
+  "decision": "ratify",
+  "author": "claude-opus-5-5 (main session, spec author)",
+  "verifier": "condukt:condukt-verifier subagent (2 rounds, separate context)",
+  "rationale": "参考実装のスコープ(ユーザー指示)で、R1-R4 が上流 ryke 0.3.0 と既存 target から実装・検査可能であることを検証者が確認した。Secure Enclave の一時鍵生成は ad-hoc 署名 CLI と書き込みを閉じた sandbox-exec で動くことを Swift プローブで実測。骨抜き(ソフトウェア鍵での R3 GREEN、無関係な原因での Err、trait を経由しない署名)を acceptance で塞ぎ、最終ラウンドで ratify 可と判定された。残る N2(非抽出ソフトウェア鍵での迂回)はフォールバック禁止とトークン指定のコードレビュー項目で扱う。",
+  "findings": [
+    {"id": "F1", "claim": "ryke.md の外部署名器行を書き換えると report テストが落ちる", "evidence_quote": "tests/report.rs:213 「r[1] != \"不可\" && r[1] != \"部分\"」", "status": "CONFIRMED", "resolution": "ryke.md は変更しない旨を R2 に、A4 の報告先を最終報告に変更"},
+    {"id": "F2", "claim": "fork テストが license 欄を直接検査しない", "evidence_quote": "ryke-0.3.0/Cargo.toml:37 「license = \"MIT\"」", "status": "CONFIRMED", "resolution": "fork.rs で license == MIT を assert"},
+    {"id": "F3", "claim": "canon の行番号ずれ", "evidence_quote": "sign.rs:124 「pub fn sign_auth_data」", "status": "CONFIRMED", "resolution": "124/146/188 に修正"},
+    {"id": "F4", "claim": "trait に秘密鍵を返すメソッドを足して迂回できる", "evidence_quote": "spec R2 acceptance(修正前)に必須メソッドの限定なし", "status": "CONFIRMED", "resolution": "必須メソッドは sign_digest_p256 のみで秘密鍵を露出しない旨を追加"},
+    {"id": "F5", "claim": "署名器 Err テストが無関係な原因の Err でも通る", "evidence_quote": "ike_auth.rs:240 「let auth = cert_auth_payload(key, &sa.peer_signature_hashes, signed_octets)?;」", "status": "CONFIRMED", "resolution": "IkeError::Crypto(テスト固有文字列) の一致、呼び出し回数 >= 1、timeout を要求し A8 を更新"},
+    {"id": "F6", "claim": "method 9 はハンドシェイク経路で通らない", "evidence_quote": "ike_auth.rs:229 「if got.auth.method != auth_method::DIGITAL_SIGNATURE」", "status": "CONFIRMED", "resolution": "単体検査のみで担保と明記し FORK.md に記載"},
+    {"id": "F7", "claim": "security-framework 系のライセンスが許容リスト外の恐れ", "evidence_quote": "security-framework-3.7.0/Cargo.toml license = \"MIT OR Apache-2.0\"", "status": "REFUTED", "refutation_evidence": "security-framework / -sys / core-foundation / -sys / bitflags / libc はすべて MIT OR Apache-2.0"},
+    {"id": "F8", "claim": "sandbox 内で一時 SE 鍵が作れない恐れ", "evidence_quote": "Swift プローブ: OK sig: true priv-nonextractable: true (sandbox-exec deny file-write*)", "status": "CONFIRMED", "resolution": "近似 sandbox で動作確認済み。fde 実プロファイルで不可なら最終報告に書き人間に聞く(A4)"},
+    {"id": "F9", "claim": "R3 がソフトウェア鍵で GREEN になる", "evidence_quote": "spec R3 acceptance(修正前)は署名・検証のみ", "status": "CONFIRMED", "resolution": "external_representation() 失敗の assert とフォールバック禁止を追加"},
+    {"id": "F10", "claim": "R3 が ExternalSigner trait を通らない", "evidence_quote": "spec R3 acceptance(修正前)", "status": "CONFIRMED", "resolution": "&dyn ExternalSigner 経由の署名と SE 署名器での loopback ハンドシェイクを要求"},
+    {"id": "F11", "claim": "永続化しないこと・非 macOS ビルドがテストで検査できない", "evidence_quote": "spec R3 acceptance「テスト後に Keychain に残らない」", "status": "UNVERIFIED", "resolution": "コードレビュー項目と明記し set_location を呼ばない具体条件に言い換え"},
+    {"id": "F12", "claim": "git diff main は main の前進で無関係な差分を拾う", "evidence_quote": "spec R4 acceptance「git diff main --」", "status": "CONFIRMED", "resolution": "基点を分岐点 49de8dd に固定"},
+    {"id": "N1", "claim": "R3 の assumptions に A3/A7 が無い", "evidence_quote": "spec R3 assumptions = [A1, A4, A5, A6]", "status": "CONFIRMED", "resolution": "A3 と A7 を追加"},
+    {"id": "N2", "claim": "非抽出ソフトウェア鍵で external_representation 失敗を満たせる可能性", "evidence_quote": "kSecAttrIsExtractable=false の挙動は未確認", "status": "UNVERIFIED", "resolution": "参考実装として、フォールバック禁止と kSecAttrTokenIDSecureEnclave 指定をコードレビュー項目で担保"}
+  ]
+}

@@ -1,0 +1,8 @@
+﻿"要件ID","試験コマンド","結果","終了コード","コミット","証跡ID","kind"
+"R1","cargo test --test fork","失敗を確認","101","9cbd570ea5b41021aa0ee91f505ccff6a0e6683c","EV-1",""
+"R1","cargo test --test fork","合格","0","766a5c36c0864e0ad1a6aa4d5b3f9f90b886a11a","EV-4",""
+"R2","cargo test --test external_signer","失敗を確認","101","9cbd570ea5b41021aa0ee91f505ccff6a0e6683c","EV-2",""
+"R2","cargo test --test external_signer","合格","0","766a5c36c0864e0ad1a6aa4d5b3f9f90b886a11a","EV-5",""
+"R3","cargo test --test secure_enclave","失敗を確認","101","9cbd570ea5b41021aa0ee91f505ccff6a0e6683c","EV-3",""
+"R3","cargo test --test secure_enclave","合格","0","766a5c36c0864e0ad1a6aa4d5b3f9f90b886a11a","EV-6",""
+"R4","cargo test --test license --test cert_handshake --test esp_roundtrip --test cert_expiry --test report","合格(失敗確認なし)","0","766a5c36c0864e0ad1a6aa4d5b3f9f90b886a11a","EV-7","guard"

@@ -1,0 +1,149 @@
+[spec]
+id = "ryke-external-signer"
+title = ""
+status = "draft"
+provenance_commit = "UNKNOWN"
+date = "2026-12-16"
+canon = []
+
+[[requirement]]
+id = "R1"
+assumptions = ["A5"]
+statement = 'ryke 0.3.0 のソースを target の crates/ryke/ に置き、ルート Cargo.toml の [patch.crates-io] で crates.io の ryke を差し替える。依存宣言 `ryke = "=0.3.0"` と version 0.3.0 は変えず、上流の LICENSE.md と FORK.md(上流版・理由・変更点)を同梱する。'
+acceptance = [
+    "`cargo test --test fork` が pass する。",
+    "tests/fork.rs が `cargo metadata` を実行し、name が ryke のパッケージの manifest_path が target の `crates/ryke/Cargo.toml` と一致し、version が `0.3.0`、license が `MIT` であることを assert する。crates.io 版(registry の ryke-0.3.0)に解決された場合は fail する。",
+    "tests/fork.rs が `crates/ryke/LICENSE.md` を読み、`MIT` と `Chebotarev` の両方を含むことを assert する。",
+    "tests/fork.rs が `crates/ryke/FORK.md` を読み、`0.3.0` を含むことを assert する。FORK.md にはフォーク理由(SigningKey が閉じた enum で外部署名器を差し込めないこと)と変更点も書く。",
+    'ルート Cargo.toml の依存宣言は `ryke = "=0.3.0"` のままで、[patch.crates-io] に ryke の path 指定がある。Cargo.lock は更新して commit され、`cargo metadata --locked` が成功する。',
+]
+canon = [
+    "docs/evaluation/ryke.md:45 「フォークして署名器の trait(または署名クロージャ)を LocalAuth::Cert に通す必要がある。」",
+    "ryke-0.3.0/LICENSE.md:1-3 「MIT License」「Copyright (c) 2026 Vladimir Chebotarev」",
+    'ryke-0.3.0/Cargo.toml:16 「version = "0.3.0"」',
+    'Cargo.toml:8 「ryke = "=0.3.0"」',
+    "tests/license.rs:120 「cargo metadata --locked failed」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R2"
+assumptions = ["A1", "A2", "A3", "A6", "A7", "A8"]
+statement = "ryke に `pub trait ExternalSigner: Send + Sync`(P-256 の SHA-256 ダイジェスト 32 バイトを受け取り X9.62 DER 署名を返す)と `SigningKey::External(Arc<dyn ExternalSigner>)` を追加し、RFC 7427 署名(sign_auth_data)と method 9 署名(sign_ecdsa_p256_raw の r||s)の両方を External で動かす。"
+acceptance = [
+    "`cargo test --test external_signer` が pass する。",
+    "`ryke::ExternalSigner` と `ryke::SigningKey` が crate ルートから参照でき、tests/external_signer.rs が `ryke::SigningKey::External(std::sync::Arc::new(..))` を構築できる。",
+    "tests/external_signer.rs はソフトウェア鍵(p256)を包み、呼び出し回数を AtomicUsize で数える ExternalSigner を定義する。その公開鍵のリーフ証明書を `ryke_eval::pki` の CA で発行し、Client の `LocalAuth::Cert { key: SigningKey::External(..), chain }` を構成する。PeerAuth::Cert は CA のみ・時刻固定(now_unix 固定)の Server と loopback でハンドシェイクし、`Client::connect` が Ok で、Server 側が `ServerEvent::Established` を返すことを assert する。",
+    "上記ハンドシェイク後、署名器の呼び出し回数が 1 以上であることを assert する。",
+    "ExternalSigner の必須メソッドは `sign_digest_p256` だけで、秘密鍵を返す・露出するメソッドを持たない。",
+    "署名器が `Err(IkeError::Crypto(\"<テスト固有の文字列>\"))` を返す場合、`Client::connect` は panic せず、その値と一致する `Err(DriverError::Ike(IkeError::Crypto(\"<テスト固有の文字列>\")))` を返し、失敗する署名器の呼び出し回数が 1 以上であることを assert する(テストは `catch_unwind` なしで通常の `Result` として受ける)。Client と Server の両方に有限の read timeout(10 秒以下)を設定し、Server スレッドの結果待ちにも timeout を付けて hang しない。",
+    "`SigningKey::External(..).sign_ecdsa_p256_raw(octets)` の戻り値が 64 バイトで、`p256::ecdsa::VerifyingKey::verify_prehash`(SHA-256(octets) に対して)で検証が通ることを assert する。",
+    "method 9 はハンドシェイクでは使われない(ryke の Server は常に Digital Signature を要求する)ため、上の単体検査だけで担保する。その旨を FORK.md に書く。docs/evaluation/ryke.md(上流 0.3.0 の評価)は変更しない。",
+    "`SigningKey::External(..).sign_auth_data(octets)` の戻り値が `[len][DER alg][DER 署名]` 形式で、`VerifyingKey::verify_auth_data` で検証が通ることを assert する。",
+]
+canon = [
+    "ryke-0.3.0/src/ikev2/sign.rs:96-101 「pub enum SigningKey { RsaSha256(Box<rsa::RsaPrivateKey>), EcdsaP256(p256::ecdsa::SigningKey), }」",
+    "ryke-0.3.0/src/ikev2/sign.rs:115 「pub fn algorithm_id(&self) -> &'static [u8] {」",
+    "ryke-0.3.0/src/ikev2/sign.rs:124 「pub fn sign_auth_data(&self, signed_octets: &[u8]) -> Result<Vec<u8>, IkeError> {」",
+    "ryke-0.3.0/src/ikev2/sign.rs:146 「pub fn sign_ecdsa_p256_raw(&self, signed_octets: &[u8]) -> Result<Vec<u8>, IkeError> {」",
+    "ryke-0.3.0/src/ikev2/ike_auth.rs:40 「Cert { key: SigningKey, chain: Vec<Vec<u8>> },」",
+    "ryke-0.3.0/src/lib.rs:81 「pub use ikev2::sign::{SigningKey, VerifyingKey};」",
+    "tests/cert_handshake.rs:26 「local: LocalAuth::Cert { key: leaf.signing_key(), chain: leaf.chain() },」",
+    "src/pki.rs:84 「pub fn issue(&self, dns_name: &str, not_before: u64, not_after: u64) -> Leaf {」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R3"
+assumptions = ["A1", "A3", "A4", "A5", "A6", "A7"]
+platforms = ["macos"]
+statement = "macOS 専用の参考実装 `ryke_eval::secure_enclave::SecureEnclaveSigner` を追加する。Security framework で Secure Enclave 上に永続化しない一時的な P-256 鍵を作り、ExternalSigner を実装し、公開鍵を SEC1 非圧縮形式で取り出せるようにする。"
+acceptance = [
+    '`cargo test --test secure_enclave` が macOS で pass する(platforms = ["macos"])。',
+    "tests/secure_enclave.rs は `SecureEnclaveSigner` の鍵を生成し、32 バイトのダイジェストに署名する。取り出した SEC1 非圧縮公開鍵(65 バイト、先頭 0x04)から `p256::ecdsa::VerifyingKey::from_sec1_bytes` を作り、署名を `verify_prehash` で検証して通ることを assert する。署名は `&dyn ryke::ExternalSigner` 経由(`sign_digest_p256`)で呼ぶ。",
+    "秘密鍵が Secure Enclave 上にあることを示すため、生成した秘密鍵の外部表現の取り出し(SecKeyCopyExternalRepresentation、security-framework の `external_representation()`)が失敗する(None / Err)ことを assert する。ソフトウェア鍵へのフォールバックは実装しない。",
+    "SecureEnclaveSigner を `SigningKey::External` に包み、R2 と同じ loopback ハンドシェイク(CA が SE の公開鍵に対してリーフを発行、Server は PeerAuth::Cert で CA のみ、時刻固定)が成功して Server が `ServerEvent::Established` を返すことを assert する。",
+    "鍵は `kSecAttrTokenIDSecureEnclave` を指定し、`kSecAttrIsPermanent = false` で作る(security-framework では `set_location` を呼ばない)。永続化しないことはコードレビューで確認する項目で、テストでは機械検査しない。",
+    "Secure Enclave が使えない環境(SE の無い Mac、権限不足)では、テストはスキップせず fail する。fail メッセージに Security framework のエラー文(CFError の description)を含める。",
+    '`SecureEnclaveSigner` は `#[cfg(target_os = "macos")]` の下にあり、macOS 以外では `cargo build` が通る(macOS 以外の環境が無いのでコードレビューで確認する項目で、テストでは機械検査しない)。tests/secure_enclave.rs も同じ cfg で囲む。',
+    """Security framework 用の依存(例: security-framework)は `[target.'cfg(target_os = "macos")'.dependencies]` に置く。""",
+]
+canon = [
+    "docs/evaluation/ryke.md:45 「Secure Enclave は ECDSA P-256 を持てるので、ryke の ECDSA P-256 方式とは合う。」",
+    "docs/DESIGN.md:25 「Secure Enclave 端末鍵 + 4 時間証明書の更新」",
+    "docs/evaluation/ryke.md:37 「Secure Enclave の鍵での署名(ryke 側に差し込み口が無いため、フォークなしでは試せない)。」",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R4"
+assumptions = ["A5"]
+kind = "guard"
+statement = "フォーク後も既存テスト(license、cert_handshake、esp_roundtrip、cert_expiry、report)がすべて通る回帰ガードとする。"
+acceptance = [
+    "`cargo test --test license --test cert_handshake --test esp_roundtrip --test cert_expiry --test report` が終了コード 0 で終わる。",
+    "tests/license.rs の normal 依存グラフ検査で、`ryke 0.3.0`(path 版)と R3 で追加した依存(security-framework 等)の推移的依存を含む全 package の license が許容リストを満たす。",
+    "既存の `tests/` を、R1〜R3 のために編集して弱めていない(このブランチの分岐点 49de8dd との差分 `git diff 49de8dd -- tests/license.rs tests/cert_handshake.rs tests/esp_roundtrip.rs tests/cert_expiry.rs tests/report.rs` が空)。",
+]
+canon = [
+    "docs/evaluation/ryke/req.md:23 「R1 ライセンス: `ryke-eval` の normal 依存グラフ(dev/build 依存を除く、ryke と推移的依存すべて)の各 package の license 式が許容リスト(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0, Unicode-DFS-2016。」",
+    'tests/license.rs:188 「reached.iter().any(|(n, v, _)| n == "ryke" && v == "0.3.0"),」',
+    "src/license.rs:3 「const ALLOWED: &[&str] = &[」",
+]
+falsifiable = true
+
+[[assumption]]
+id = "A1"
+statement = "参考実装である。エラー種別の網羅、RSA の外部署名、鍵の永続化・Keychain 管理、NetworkExtension への組み込みは範囲外とする。"
+basis = "ユーザー指示「参考の実装でいいので」(要望の A1)。元に戻せる範囲の絞り込みで、後から広げられる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A2"
+statement = "ECP-256(DH グループ 19)には対応しない。"
+basis = "ユーザー判断「ECP-256はまずは不要」(要望の A2)。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A3"
+statement = "既存サーバー・strongSwan との相互接続は後回しとし、検証は ryke 同士の loopback ハンドシェイクに限る。"
+basis = "ユーザー判断(要望の A3)。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A4"
+statement = "Secure Enclave の鍵生成は、署名されていない CLI テストからでも一時鍵(kSecAttrIsPermanent = false)なら可能と想定する。検証者が Apple M2 / macOS 27.2.1 で、ad-hoc 署名の CLI と書き込みを閉じた sandbox-exec の中で一時 SE 鍵の生成・署名・秘密鍵取り出し不可を確認済み。fde の実際の sandbox プロファイル内で不可だった場合は、その事実を最終報告に書き(docs/evaluation/ryke.md には書かない)、R3 の扱い(entitlement 付き署名など)を人間に聞く。"
+basis = "要望の A4。canon には、署名なしバイナリで Secure Enclave 鍵を作れるかが書かれていない。想定が外れたときの扱いはユーザーが決めている。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A5"
+statement = "フォークは [patch.crates-io] で行い、version 0.3.0 を保つ。tests/license.rs の許容リストは、Security framework 用の依存を含めて満たす。"
+basis = "要望の A5。security-framework 系の license が許容リストに入るかは、実装時に `cargo test --test license` で確認する。入らない場合は、依存の選び直しか許容リストの変更を人間に上げる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A6"
+statement = "ExternalSigner のメソッドは `fn sign_digest_p256(&self, digest: &[u8; 32]) -> Result<Vec<u8>, IkeError>` とする。戻り値は X9.62 DER 署名で、失敗は IkeError で返す。SigningKey::External の algorithm_id は ECDSA_P256_SHA256 とし、sign_ecdsa_p256_raw は DER を r||s の 64 バイトに変換する。DER が不正なら panic せず IkeError を返す。"
+basis = "要望はメソッドの名前・引数型・エラー型を決めていない。既存の sign_auth_data / sign_ecdsa_p256_raw が Result<Vec<u8>, IkeError> を返すのに倣った。名前は後から差し替えられる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A7"
+statement = "公開鍵指定の証明書発行 API は `ryke_eval::pki::Ca::issue_for_public_key(&self, dns_name: &str, not_before: u64, not_after: u64, public_key: &p256::ecdsa::VerifyingKey) -> Vec<u8>`(リーフ証明書 DER)として pki.rs に追加する。既存の `Ca::issue` / `Leaf` の挙動は変えない。"
+basis = "src/pki.rs の issue は鍵を内部で生成し、公開鍵を指定する口が無い。要望は「既存 API に公開鍵指定の発行が無ければ実装側で追加」としか書いておらず、名前と戻り値は決めていない。追加のみなので R4 の既存テストには影響しない。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A8"
+statement = "R2 の署名器エラー時テストの期待は「署名器が返した IkeError::Crypto(テスト固有文字列) がそのまま Client::connect の Err(DriverError::Ike(..)) として返る」とする(ryke は署名エラーを ? で伝播するので変換しない)。"
+basis = "要望は「Err を返す」としか書いておらず、エラー種別の網羅は A1 で範囲外としている。tests/cert_handshake.rs が DriverError::Ike を使うのに倣った。"
+reversible = true
+blocking = false
