@@ -22,5 +22,14 @@ regex = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 
+# Release staticlib for the app: fat LTO, one codegen unit. panic stays "unwind":
+# the FFI layer turns panics into RYKE_ERR_PANIC with catch_unwind.
+# Debug info is removed from the .a by scripts/build-lib.sh (`strip -S`), because
+# cargo's `strip` setting does not apply to static archives.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = false
+
 [patch.crates-io]
 ryke = { path = "crates/ryke" }
