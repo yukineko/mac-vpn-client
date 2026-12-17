@@ -146,3 +146,12 @@ features = [
     "builder",
 ]
 default-features = false
+
+[dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["ring", "std", "tls12"]
+
+[[example]]
+name = "eap_tls_connect"
+path = "examples/eap_tls_connect.rs"

@@ -1,0 +1,242 @@
+//! EAP-TLS IKEv2 client for a strongSwan server (`rightauth=eap-tls`, `eap_identity=%identity`):
+//! connects, prints the assigned tunnel config, and pings through the tunnel
+//! with userspace ESP (no TUN device, no root).
+//!
+//! ```text
+//! cargo run --example eap_tls_connect -- \
+//!     --server vpn.example.com --ca ca.crt --cert user.crt --key user.key \
+//!     --identity alice@example.com [--ping 10.0.0.1] [--count 4] [--tls13] [--stay 60]
+//! ```
+//!
+//! `--cert`/`--key` are PEM (a PKCS#12 converts with
+//! `openssl pkcs12 -in u.p12 -clcerts -nokeys -out user.crt` and
+//! `openssl pkcs12 -in u.p12 -nocerts -nodes -out user.key`).
+
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ryke::ikev2::eap_tls::client_config;
+use ryke::rustls::pki_types::pem::PemObject;
+use ryke::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use ryke::{
+    aes256_sha256_modp2048_offer, ConnectOptions, EapTlsConfig, Identification, OsEntropy, Received, TlsVersions,
+};
+
+struct Args {
+    server: String,
+    server_name: Option<String>,
+    ca: String,
+    cert: String,
+    key: String,
+    identity: String,
+    ping: Option<Ipv4Addr>,
+    count: u32,
+    tls13: bool,
+    stay: u64,
+    no_force_natt: bool,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: eap_tls_connect --server HOST[:PORT] --ca CA.pem --cert CERT.pem --key KEY.pem --identity UPN\n\
+         \t[--server-name FQDN] [--ping IPv4] [--count N] [--tls13] [--stay SECONDS] [--no-force-natt]"
+    );
+    std::process::exit(2)
+}
+
+fn parse_args() -> Args {
+    let mut it = std::env::args().skip(1);
+    let (mut server, mut server_name, mut ca, mut cert, mut key, mut identity) = (None, None, None, None, None, None);
+    let (mut ping, mut count, mut tls13, mut stay, mut no_force_natt) = (None, 4u32, false, 0u64, false);
+    while let Some(a) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--server" => server = Some(val()),
+            "--server-name" => server_name = Some(val()),
+            "--ca" => ca = Some(val()),
+            "--cert" => cert = Some(val()),
+            "--key" => key = Some(val()),
+            "--identity" => identity = Some(val()),
+            "--ping" => ping = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--count" => count = val().parse().unwrap_or_else(|_| usage()),
+            "--stay" => stay = val().parse().unwrap_or_else(|_| usage()),
+            "--tls13" => tls13 = true,
+            "--no-force-natt" => no_force_natt = true,
+            _ => usage(),
+        }
+    }
+    Args {
+        server: server.unwrap_or_else(|| usage()),
+        server_name,
+        ca: ca.unwrap_or_else(|| usage()),
+        cert: cert.unwrap_or_else(|| usage()),
+        key: key.unwrap_or_else(|| usage()),
+        identity: identity.unwrap_or_else(|| usage()),
+        ping,
+        count,
+        tls13,
+        stay,
+        no_force_natt,
+    }
+}
+
+fn load_certs(path: &str) -> Result<Vec<Vec<u8>>, String> {
+    let certs: Vec<Vec<u8>> = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("{path}: {e}"))?
+        .map(|c| c.map(|c| c.to_vec()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{path}: {e}"))?;
+    if certs.is_empty() {
+        // Maybe DER.
+        return Ok(vec![std::fs::read(path).map_err(|e| format!("{path}: {e}"))?]);
+    }
+    Ok(certs)
+}
+
+fn checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for c in data.chunks(2) {
+        sum += (c[0] as u32) << 8 | *c.get(1).unwrap_or(&0) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn icmp_echo(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16) -> Vec<u8> {
+    let payload = b"ryke-eap-tls-ping";
+    let total = 20 + 8 + payload.len();
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[4..6].copy_from_slice(&seq.to_be_bytes());
+    p[8] = 64;
+    p[9] = 1;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    let ck = checksum(&p[..20]);
+    p[10..12].copy_from_slice(&ck.to_be_bytes());
+    p[20] = 8;
+    p[24..26].copy_from_slice(&id.to_be_bytes());
+    p[26..28].copy_from_slice(&seq.to_be_bytes());
+    p[28..].copy_from_slice(payload);
+    let ick = checksum(&p[20..]);
+    p[22..24].copy_from_slice(&ick.to_be_bytes());
+    p
+}
+
+fn run() -> Result<(), String> {
+    let a = parse_args();
+    let server: SocketAddr = {
+        let s = if a.server.contains(':') { a.server.clone() } else { format!("{}:500", a.server) };
+        s.to_socket_addrs()
+            .map_err(|e| format!("resolve {s}: {e}"))?
+            .find(|x| x.is_ipv4())
+            .ok_or_else(|| format!("{s}: no IPv4 address"))?
+    };
+    let host = a.server.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or(a.server.clone());
+    let server_name = a.server_name.clone().unwrap_or(host);
+
+    let cas = load_certs(&a.ca)?;
+    let chain = load_certs(&a.cert)?;
+    let key = PrivateKeyDer::from_pem_file(&a.key).map_err(|e| format!("{}: {e}", a.key))?;
+    let versions = if a.tls13 { TlsVersions::Tls12And13 } else { TlsVersions::Tls12 };
+    let tls = client_config(&cas, chain, key, versions).map_err(|e| format!("TLS config: {e}"))?;
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    // IDi = our LAN IPv4, like the Windows client.
+    let local_ip = {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        s.connect(server).map_err(|e| e.to_string())?;
+        match s.local_addr().map_err(|e| e.to_string())?.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            _ => Ipv4Addr::UNSPECIFIED,
+        }
+    };
+    let cfg = EapTlsConfig {
+        id: Identification { id_type: 1, data: local_ip.octets().to_vec() },
+        eap_identity: a.identity.as_bytes().to_vec(),
+        cas: cas.clone(),
+        server_name: server_name.clone(),
+        now_unix: now,
+        tls,
+    };
+    let opts = ConnectOptions {
+        server,
+        offer: aes256_sha256_modp2048_offer(),
+        force_natt: !a.no_force_natt,
+        timeout: Duration::from_secs(3),
+        attempts: 4,
+    };
+
+    let mut entropy = OsEntropy::new().map_err(|e| e.to_string())?;
+    eprintln!("connecting to {server} ({server_name}) as {} …", a.identity);
+    let t0 = Instant::now();
+    let mut s = ryke::ikev2::eap_tls_client::connect(&mut entropy, &opts, cfg).map_err(|e| format!("connect failed: {e}"))?;
+    println!("ESTABLISHED in {} ms", t0.elapsed().as_millis());
+    println!("  NAT-T:        {} (peer {})", s.natt, s.peer);
+    println!("  IKE SPIs:     {:016x}_i {:016x}_r", s.sa.spi_i, s.sa.spi_r);
+    println!("  ESP SPIs:     in {:08x} / out {:08x}", s.local_spi, s.peer_spi);
+    println!("  virtual IP:   {:?}", s.tunnel.assigned_ipv4);
+    println!("  DNS:          {:?}", s.tunnel.dns);
+    println!("  remote TS:    {:?}", s.tunnel.remote_ts);
+
+    let vip = s.tunnel.assigned_ipv4.ok_or("server assigned no virtual IP")?;
+    let target = a.ping.or_else(|| s.tunnel.dns.first().copied());
+    let mut ok = true;
+    if let Some(dst) = target {
+        let id = (std::process::id() & 0xffff) as u16;
+        let mut replies = 0;
+        for seq in 1..=a.count as u16 {
+            let sent = Instant::now();
+            s.send(&icmp_echo(vip, dst, id, seq), 4).map_err(|e| e.to_string())?;
+            let deadline = sent + Duration::from_secs(2);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    println!("  ping {dst} seq={seq}: timeout");
+                    break;
+                }
+                s.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+                match s.recv(&mut entropy) {
+                    Ok(Received::Packet(p, _)) if p.len() >= 28 && p[9] == 1 && p[20] == 0 && p[26..28] == seq.to_be_bytes() => {
+                        println!("  ping {dst} seq={seq}: reply in {:.1} ms (via ESP)", sent.elapsed().as_secs_f64() * 1000.0);
+                        replies += 1;
+                        break;
+                    }
+                    Ok(Received::Closed) => return Err("server closed the SA".into()),
+                    Ok(_) => continue,
+                    Err(e) if e.0.contains("timed out") || e.0.contains("Resource temporarily") || e.0.contains("would block") => continue,
+                    Err(e) => eprintln!("  recv: {e}"),
+                }
+            }
+        }
+        println!("  {replies}/{} replies", a.count);
+        ok = replies > 0;
+    }
+
+    // Optionally stay up (answering DPD, sending NAT keepalives).
+    let until = Instant::now() + Duration::from_secs(a.stay);
+    while Instant::now() < until {
+        s.keepalive(Duration::from_secs(20)).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
+        if let Ok(Received::Closed) = s.recv(&mut entropy) {
+            return Err("server closed the SA".into());
+        }
+    }
+    s.close(&mut entropy).map_err(|e| e.to_string())?;
+    println!("closed (IKE SA delete sent)");
+    if ok { Ok(()) } else { Err("no ping replies through the tunnel".into()) }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -29,7 +29,8 @@ use crate::ikev2::payload::{
 };
 use std::net::Ipv4Addr;
 use crate::ikev2::sign::SigningKey;
-use crate::ikev2::sk::{build_encrypted_gcm, open_encrypted_gcm};
+use crate::ikev2::sk::{build_encrypted, open_encrypted};
+use crate::role::Role;
 
 /// How this side proves its own identity in `IKE_AUTH`.
 pub enum LocalAuth {
@@ -335,7 +336,7 @@ pub fn initiator_auth_request(
     inner.push((PayloadType::TrafficSelectorResponder, full_tunnel_ts()));
     let first = first_payload_type(&inner);
     let inner_bytes = encode_payload_chain(&inner);
-    build_encrypted_gcm(ike_auth_header(sa, false), first, &inner_bytes, &sa.keys.sk_ei, iv)
+    build_encrypted(ike_auth_header(sa, false), first, &inner_bytes, sa.sk_key(Role::Initiator), iv)
 }
 
 /// Initiator: build the **EAP-mode** `IKE_AUTH` request `SK { IDi, SAi2, TSi, TSr }`
@@ -355,7 +356,7 @@ pub fn initiator_eap_request(
     ];
     let first = first_payload_type(&inner);
     let inner_bytes = encode_payload_chain(&inner);
-    build_encrypted_gcm(ike_auth_header(sa, false), first, &inner_bytes, &sa.keys.sk_ei, iv)
+    build_encrypted(ike_auth_header(sa, false), first, &inner_bytes, sa.sk_key(Role::Initiator), iv)
 }
 
 /// Like [`initiator_eap_request`] but also carries a `CERTREQ` payload listing
@@ -377,7 +378,7 @@ pub fn initiator_eap_request_with_certreq(
     ];
     let first = first_payload_type(&inner);
     let inner_bytes = encode_payload_chain(&inner);
-    build_encrypted_gcm(ike_auth_header(sa, false), first, &inner_bytes, &sa.keys.sk_ei, iv)
+    build_encrypted(ike_auth_header(sa, false), first, &inner_bytes, sa.sk_key(Role::Initiator), iv)
 }
 
 /// Responder: decrypt + verify the initiator's `IKE_AUTH` request, then build
@@ -410,7 +411,7 @@ pub fn responder_process_auth_with_config(
     tunnel: Option<&ServerTunnelConfig>,
 ) -> Result<(Vec<u8>, Identification, u32), IkeError> {
     // The initiator encrypts with SK_ei.
-    let (first, inner) = open_encrypted_gcm(request, &sa.keys.sk_ei)?;
+    let (first, inner) = open_encrypted(request, sa.sk_key(Role::Initiator))?;
     let got = parse_auth_inner(first, &inner)?;
 
     let octets = initiator_signed_octets(&sa.init_message, &sa.nr, &sa.keys.sk_pi, &got.id_body);
@@ -465,7 +466,7 @@ pub fn responder_process_auth_with_config(
     inner_out.push((PayloadType::Notify, crate::ikev2::mobike::mobike_supported().to_bytes()));
     let first_out = first_payload_type(&inner_out);
     let inner_bytes = encode_payload_chain(&inner_out);
-    let response = build_encrypted_gcm(ike_auth_header(sa, true), first_out, &inner_bytes, &sa.keys.sk_er, iv)?;
+    let response = build_encrypted(ike_auth_header(sa, true), first_out, &inner_bytes, sa.sk_key(Role::Responder), iv)?;
     Ok((response, peer_id, peer_child_spi))
 }
 
@@ -475,7 +476,7 @@ pub fn responder_process_auth_with_config(
 /// inside the GCM-protected `SK{}`, so it still requires the `IKE_SA_INIT` keys:
 /// an attacker cannot present an arbitrary identity without the DH secrets.
 pub fn peer_id_from_auth(sa: &CompletedSaInit, request: &[u8]) -> Result<Identification, IkeError> {
-    let (first, inner) = open_encrypted_gcm(request, &sa.keys.sk_ei)?;
+    let (first, inner) = open_encrypted(request, sa.sk_key(Role::Initiator))?;
     let got = parse_auth_inner(first, &inner)?;
     Identification::parse(&got.id_body)
 }
@@ -485,7 +486,7 @@ pub fn peer_id_from_auth(sa: &CompletedSaInit, request: &[u8]) -> Result<Identif
 /// [`peer_id_from_auth`] (which requires AUTH) can't read it — this extracts the
 /// `IDi` directly. Returns `None` if the message can't be opened or has no ID.
 pub fn peer_id_from_request(sa: &CompletedSaInit, request: &[u8]) -> Option<Identification> {
-    let (first, inner) = open_encrypted_gcm(request, &sa.keys.sk_ei).ok()?;
+    let (first, inner) = open_encrypted(request, sa.sk_key(Role::Initiator)).ok()?;
     let idi = payloads(first, &inner)
         .flatten()
         .find(|p| p.payload_type == PayloadType::IdInitiator)?;
@@ -496,7 +497,7 @@ pub fn peer_id_from_request(sa: &CompletedSaInit, request: &[u8]) -> Option<Iden
 /// i.e. it carries no `AUTH` payload (the initiator is saying "I'll authenticate
 /// with EAP", RFC 7296 §2.16). A PSK/cert client always includes `AUTH`.
 pub fn is_eap_request(sa: &CompletedSaInit, request: &[u8]) -> bool {
-    let Ok((first, inner)) = open_encrypted_gcm(request, &sa.keys.sk_ei) else {
+    let Ok((first, inner)) = open_encrypted(request, sa.sk_key(Role::Initiator)) else {
         return false;
     };
     let has_auth = payloads(first, &inner)
@@ -510,7 +511,7 @@ pub fn is_eap_request(sa: &CompletedSaInit, request: &[u8]) -> bool {
 /// none. A responder can use this to keep a CERTREQ client on its existing cert
 /// while serving native (no-CERTREQ) clients an alternate one.
 pub fn client_sent_certreq(sa: &CompletedSaInit, request: &[u8]) -> bool {
-    let Ok((first, inner)) = open_encrypted_gcm(request, &sa.keys.sk_ei) else {
+    let Ok((first, inner)) = open_encrypted(request, sa.sk_key(Role::Initiator)) else {
         return false;
     };
     payloads(first, &inner)
@@ -536,7 +537,7 @@ pub fn initiator_verify_auth_with_config(
     cfg: &AuthConfig,
 ) -> Result<(Identification, u32, TunnelConfig), IkeError> {
     // The responder encrypts with SK_er.
-    let (first, inner) = open_encrypted_gcm(response, &sa.keys.sk_er)?;
+    let (first, inner) = open_encrypted(response, sa.sk_key(Role::Responder))?;
     let got = parse_auth_inner(first, &inner)?;
 
     let octets = responder_signed_octets(&sa.resp_message, &sa.ni, &sa.keys.sk_pr, &got.id_body);

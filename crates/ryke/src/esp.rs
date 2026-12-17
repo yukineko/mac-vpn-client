@@ -44,7 +44,17 @@ pub struct EspSa {
     seq: u32,
     /// Receive-side anti-replay window (RFC 4303 §3.4.3).
     replay: Mutex<ReplayWindow>,
+    /// `Some` for AES-256-CBC + HMAC-SHA2-256-128 (RFC 3602 / RFC 4868); then
+    /// `key`/`salt` are unused.
+    cbc: Option<CbcHmacKeys>,
 }
+
+struct CbcHmacKeys {
+    enc: [u8; 32],
+    integ: [u8; 32],
+}
+
+const CBC_BLOCK: usize = 16;
 
 /// 64-wide sliding window: `top` is the highest accepted sequence, bit i of
 /// `bitmap` marks `top - i` as received.
@@ -89,7 +99,103 @@ impl EspSa {
         key.copy_from_slice(&key_material[..KEY_LEN]);
         let mut salt = [0u8; SALT_LEN];
         salt.copy_from_slice(&key_material[KEY_LEN..]);
-        Ok(EspSa { spi, key, salt, seq: 0, replay: Mutex::new(ReplayWindow::default()) })
+        Ok(EspSa { spi, key, salt, seq: 0, replay: Mutex::new(ReplayWindow::default()), cbc: None })
+    }
+
+    /// AES-256-CBC + HMAC-SHA2-256-128 (the suite strongSwan's
+    /// `esp=aes256-sha256` selects): a 32-byte encryption key and a 32-byte
+    /// integrity key, as produced by [`crate::derive_child_keys`].
+    pub fn new_cbc_hmac(spi: u32, enc: &[u8], integ: &[u8]) -> Result<Self, IkeError> {
+        let (Ok(enc), Ok(integ)) = (<[u8; 32]>::try_from(enc), <[u8; 32]>::try_from(integ)) else {
+            return Err(IkeError::Crypto("ESP CBC/HMAC keys must be 32 bytes each"));
+        };
+        Ok(EspSa {
+            spi,
+            key: [0u8; KEY_LEN],
+            salt: [0u8; SALT_LEN],
+            seq: 0,
+            replay: Mutex::new(ReplayWindow::default()),
+            cbc: Some(CbcHmacKeys { enc, integ }),
+        })
+    }
+
+    fn cbc_icv(integ: &[u8], data: &[u8]) -> [u8; ICV_LEN] {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(integ).expect("any key length");
+        mac.update(data);
+        let mut out = [0u8; ICV_LEN];
+        out.copy_from_slice(&mac.finalize().into_bytes()[..ICV_LEN]);
+        out
+    }
+
+    fn seal_cbc(&mut self, inner: &[u8], next_header: u8) -> Result<Vec<u8>, IkeError> {
+        let k = self.cbc.as_ref().expect("cbc keys");
+        self.seq = self.seq.checked_add(1).ok_or(IkeError::Crypto("ESP sequence number exhausted; rekey required"))?;
+        let seq = self.seq;
+        // IV = AES_K(SPI | seq | 0^8): unpredictable without the key, unique per packet.
+        let iv: [u8; CBC_BLOCK] = {
+            use aes::cipher::{BlockEncrypt, KeyInit as _};
+            let c = aes::Aes256::new_from_slice(&k.enc).expect("32-byte key");
+            let mut b = aes::Block::default();
+            b[..4].copy_from_slice(&self.spi.to_be_bytes());
+            b[4..8].copy_from_slice(&seq.to_be_bytes());
+            c.encrypt_block(&mut b);
+            b.into()
+        };
+        let unpadded = inner.len() + 2;
+        let pad = (CBC_BLOCK - unpadded % CBC_BLOCK) % CBC_BLOCK;
+        let mut plaintext = Vec::with_capacity(unpadded + pad);
+        plaintext.extend_from_slice(inner);
+        for i in 0..pad {
+            plaintext.push((i + 1) as u8);
+        }
+        plaintext.push(pad as u8);
+        plaintext.push(next_header);
+        let ct = crate::ikev2::sk::cbc_encrypt(&k.enc, &iv, &plaintext)?;
+        let mut out = Vec::with_capacity(ESP_HEADER_LEN + CBC_BLOCK + ct.len() + ICV_LEN);
+        out.extend_from_slice(&self.spi.to_be_bytes());
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&ct);
+        let icv = Self::cbc_icv(&k.integ, &out);
+        out.extend_from_slice(&icv);
+        Ok(out)
+    }
+
+    fn open_cbc(&self, packet: &[u8]) -> Result<(Vec<u8>, u8), IkeError> {
+        let k = self.cbc.as_ref().expect("cbc keys");
+        let min = ESP_HEADER_LEN + CBC_BLOCK + CBC_BLOCK + ICV_LEN;
+        if packet.len() < min {
+            return Err(IkeError::Truncated { need: min, have: packet.len() });
+        }
+        let spi = u32::from_be_bytes(packet[0..4].try_into().unwrap());
+        if spi != self.spi {
+            return Err(IkeError::Crypto("ESP SPI does not match this SA"));
+        }
+        let seq = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        if !self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(seq) {
+            return Err(IkeError::Crypto("ESP replayed or out-of-window sequence number"));
+        }
+        let (authed, icv) = packet.split_at(packet.len() - ICV_LEN);
+        let want = Self::cbc_icv(&k.integ, authed);
+        if want.iter().zip(icv).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+            return Err(IkeError::BadIntegrity);
+        }
+        let iv = &authed[ESP_HEADER_LEN..ESP_HEADER_LEN + CBC_BLOCK];
+        let plaintext = crate::ikev2::sk::cbc_decrypt(&k.enc, iv, &authed[ESP_HEADER_LEN + CBC_BLOCK..])?;
+        {
+            let mut w = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+            if !w.check(seq) {
+                return Err(IkeError::Crypto("ESP replayed or out-of-window sequence number"));
+            }
+            w.record(seq);
+        }
+        let next_header = plaintext[plaintext.len() - 1];
+        let pad_len = plaintext[plaintext.len() - 2] as usize;
+        if plaintext.len() < 2 + pad_len {
+            return Err(IkeError::Crypto("ESP pad length exceeds plaintext"));
+        }
+        Ok((plaintext[..plaintext.len() - 2 - pad_len].to_vec(), next_header))
     }
 
     pub fn spi(&self) -> u32 {
@@ -110,6 +216,9 @@ impl EspSa {
     /// Encrypt an inner IP packet into an ESP packet (tunnel mode). Advances the
     /// sequence number, which must never repeat under one key.
     pub fn seal(&mut self, inner: &[u8], next_header: u8) -> Result<Vec<u8>, IkeError> {
+        if self.cbc.is_some() {
+            return self.seal_cbc(inner, next_header);
+        }
         self.seq = self
             .seq
             .checked_add(1)
@@ -149,6 +258,9 @@ impl EspSa {
     /// Decrypt an ESP packet, returning the inner IP packet and its Next Header.
     /// The packet's SPI must match this SA.
     pub fn open(&self, packet: &[u8]) -> Result<(Vec<u8>, u8), IkeError> {
+        if self.cbc.is_some() {
+            return self.open_cbc(packet);
+        }
         let min = ESP_HEADER_LEN + IV_LEN + ICV_LEN;
         if packet.len() < min {
             return Err(IkeError::Truncated { need: min, have: packet.len() });
@@ -226,6 +338,25 @@ impl ChildSa {
     }
 }
 
+impl ChildSa {
+    /// Like [`ChildSa::derive`] for AES-256-CBC + HMAC-SHA2-256-128
+    /// (32-byte encryption + 32-byte integrity key per direction).
+    pub fn derive_cbc_hmac(sk_d: &[u8], ni: &[u8], nr: &[u8], role: Role, local_spi: u32, peer_spi: u32) -> ChildSa {
+        let k = derive_child_keys(sk_d, ni, nr, 32, 32);
+        let esp = |spi: u32, e: &[u8], i: &[u8]| EspSa::new_cbc_hmac(spi, e, i).expect("32-byte keys");
+        match role {
+            Role::Initiator => ChildSa {
+                outbound: esp(peer_spi, &k.encr_i, &k.integ_i),
+                inbound: esp(local_spi, &k.encr_r, &k.integ_r),
+            },
+            Role::Responder => ChildSa {
+                outbound: esp(peer_spi, &k.encr_r, &k.integ_r),
+                inbound: esp(local_spi, &k.encr_i, &k.integ_i),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +423,35 @@ mod tests {
         let rx2 = EspSa::new(5, &[8u8; 36]).unwrap();
         let good = tx2.seal(b"y", 4).unwrap();
         assert_eq!(rx2.open(&good).unwrap_err(), IkeError::BadIntegrity);
+    }
+
+    #[test]
+    fn cbc_hmac_seal_open_roundtrip_and_replay() {
+        let (e, i) = ([1u8; 32], [2u8; 32]);
+        let mut tx = EspSa::new_cbc_hmac(7, &e, &i).unwrap();
+        let rx = EspSa::new_cbc_hmac(7, &e, &i).unwrap();
+        for len in 0..40usize {
+            let inner: Vec<u8> = (0..len as u8).collect();
+            let p = tx.seal(&inner, next_header::IPV4).unwrap();
+            assert_eq!((p.len() - ESP_HEADER_LEN - CBC_BLOCK - ICV_LEN) % CBC_BLOCK, 0);
+            let (out, nh) = rx.open(&p).unwrap();
+            assert_eq!((out, nh), (inner, next_header::IPV4));
+            assert!(rx.open(&p).is_err(), "replay rejected");
+        }
+        let mut p = tx.seal(b"x", 4).unwrap();
+        p[20] ^= 1;
+        assert_eq!(rx.open(&p).unwrap_err(), IkeError::BadIntegrity);
+    }
+
+    #[test]
+    fn cbc_child_sa_directions_pair_up() {
+        let sk_d = [5u8; 32];
+        let (ni, nr) = ([1u8; 32], [2u8; 32]);
+        let mut a = ChildSa::derive_cbc_hmac(&sk_d, &ni, &nr, Role::Initiator, 0x11, 0x22);
+        let mut b = ChildSa::derive_cbc_hmac(&sk_d, &ni, &nr, Role::Responder, 0x22, 0x11);
+        let p = a.outbound.seal(b"hello", 4).unwrap();
+        assert_eq!(b.inbound.open(&p).unwrap().0, b"hello");
+        let q = b.outbound.seal(b"world", 4).unwrap();
+        assert_eq!(a.inbound.open(&q).unwrap().0, b"world");
     }
 }

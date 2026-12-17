@@ -154,6 +154,142 @@ pub fn open_encrypted_gcm(message: &[u8], sk_e: &[u8]) -> Result<(PayloadType, V
     Ok((first_inner, inner))
 }
 
+
+// ---------------------------------------------------------------------------
+// Suite-generic SK payload: AES-GCM-16-256 or AES-CBC-256 + HMAC-SHA2-256-128.
+// ---------------------------------------------------------------------------
+
+/// The keys protecting one direction of SK payloads, tagged by suite.
+#[derive(Debug, Clone, Copy)]
+pub enum SkKey<'a> {
+    /// AES-256-GCM-16: the 36-byte `SK_e` (key ‖ salt).
+    Gcm(&'a [u8]),
+    /// AES-256-CBC with AUTH_HMAC_SHA2_256_128 (RFC 7296 §3.14, RFC 4868):
+    /// the 32-byte `SK_e` and the 32-byte `SK_a`.
+    CbcHmac { enc: &'a [u8], integ: &'a [u8] },
+}
+
+const CBC_BLOCK: usize = 16;
+const HMAC_ICV_LEN: usize = 16;
+
+/// The 16-byte CBC IV derived from the caller's 8 random bytes: the AES
+/// encryption of `iv8 ‖ 0⁸` under `SK_e` (NIST SP 800-38A App. C — an IV made
+/// by encrypting a nonce is unpredictable to anyone without the key).
+fn cbc_iv(enc: &[u8], iv8: &[u8; IV_LEN]) -> Result<[u8; CBC_BLOCK], IkeError> {
+    use aes::cipher::{BlockEncrypt, KeyInit as _};
+    let cipher = aes::Aes256::new_from_slice(enc).map_err(|_| IkeError::Crypto("SK_e must be 32 bytes for AES-256-CBC"))?;
+    let mut block = aes::Block::default();
+    block[..IV_LEN].copy_from_slice(iv8);
+    cipher.encrypt_block(&mut block);
+    Ok(block.into())
+}
+
+fn hmac_icv(integ: &[u8], data: &[u8]) -> [u8; HMAC_ICV_LEN] {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(integ).expect("HMAC takes any key length");
+    mac.update(data);
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; HMAC_ICV_LEN];
+    out.copy_from_slice(&full[..HMAC_ICV_LEN]);
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// AES-256-CBC encrypt `iv ‖ E(plaintext)`; `plaintext` must be block-aligned.
+pub(crate) fn cbc_encrypt(enc: &[u8], iv: &[u8; CBC_BLOCK], plaintext: &[u8]) -> Result<Vec<u8>, IkeError> {
+    use cbc::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+    let e = cbc::Encryptor::<aes::Aes256>::new_from_slices(enc, iv).map_err(|_| IkeError::Crypto("bad AES-256-CBC key"))?;
+    Ok(e.encrypt_padded_vec_mut::<NoPadding>(plaintext))
+}
+
+pub(crate) fn cbc_decrypt(enc: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, IkeError> {
+    use cbc::cipher::{block_padding::NoPadding, BlockDecryptMut, KeyIvInit};
+    if ct.is_empty() || ct.len() % CBC_BLOCK != 0 {
+        return Err(IkeError::Crypto("CBC ciphertext is not block-aligned"));
+    }
+    let d = cbc::Decryptor::<aes::Aes256>::new_from_slices(enc, iv).map_err(|_| IkeError::Crypto("bad AES-256-CBC key"))?;
+    d.decrypt_padded_vec_mut::<NoPadding>(ct).map_err(|_| IkeError::Crypto("CBC decryption failed"))
+}
+
+/// Build a full IKE message whose only payload is an SK payload, under either
+/// suite. `iv` is 8 fresh random bytes (the GCM explicit IV, or the seed of the
+/// CBC IV).
+pub fn build_encrypted(
+    header: IkeHeader,
+    first_inner: PayloadType,
+    inner: &[u8],
+    key: SkKey<'_>,
+    iv: &[u8; IV_LEN],
+) -> Result<Vec<u8>, IkeError> {
+    let (enc, integ) = match key {
+        SkKey::Gcm(sk_e) => return build_encrypted_gcm(header, first_inner, inner, sk_e, iv),
+        SkKey::CbcHmac { enc, integ } => (enc, integ),
+    };
+    let mut header = header;
+    let cbc_iv = cbc_iv(enc, iv)?;
+    // Plaintext = inner ‖ padding ‖ pad_length, a whole number of blocks.
+    let pad = (CBC_BLOCK - (inner.len() + 1) % CBC_BLOCK) % CBC_BLOCK;
+    let mut plaintext = Vec::with_capacity(inner.len() + pad + 1);
+    plaintext.extend_from_slice(inner);
+    plaintext.extend(std::iter::repeat(0u8).take(pad));
+    plaintext.push(pad as u8);
+    let ct = cbc_encrypt(enc, &cbc_iv, &plaintext)?;
+
+    let sk_payload_len = 4 + CBC_BLOCK + ct.len() + HMAC_ICV_LEN;
+    let total_len = IkeHeader::LEN + sk_payload_len;
+    header.next_payload = PayloadType::Encrypted;
+    header.length = total_len as u32;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header.to_bytes());
+    out.push(first_inner.to_u8());
+    out.push(0);
+    out.extend_from_slice(&(sk_payload_len as u16).to_be_bytes());
+    out.extend_from_slice(&cbc_iv);
+    out.extend_from_slice(&ct);
+    // ICV covers everything from the IKE header through the ciphertext.
+    let icv = hmac_icv(integ, &out);
+    out.extend_from_slice(&icv);
+    Ok(out)
+}
+
+/// Verify and decrypt the SK payload of a full message under either suite.
+pub fn open_encrypted(message: &[u8], key: SkKey<'_>) -> Result<(PayloadType, Vec<u8>), IkeError> {
+    let (enc, integ) = match key {
+        SkKey::Gcm(sk_e) => return open_encrypted_gcm(message, sk_e),
+        SkKey::CbcHmac { enc, integ } => (enc, integ),
+    };
+    let header = IkeHeader::parse(message)?;
+    if header.next_payload != PayloadType::Encrypted {
+        return Err(IkeError::MissingPayload("SK"));
+    }
+    let body = &message[IkeHeader::LEN..];
+    if body.len() < 4 {
+        return Err(IkeError::Truncated { need: 4, have: body.len() });
+    }
+    let first_inner = PayloadType::from_u8(body[0]);
+    let sk_payload_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    if sk_payload_len < 4 + CBC_BLOCK + CBC_BLOCK + HMAC_ICV_LEN || sk_payload_len > body.len() {
+        return Err(IkeError::BadLength { declared: sk_payload_len, available: body.len() });
+    }
+    let end = IkeHeader::LEN + sk_payload_len;
+    let (authed, icv) = message[..end].split_at(end - HMAC_ICV_LEN);
+    if !ct_eq(&hmac_icv(integ, authed), icv) {
+        return Err(IkeError::BadIntegrity);
+    }
+    let sk_body = &authed[IkeHeader::LEN + 4..];
+    let (iv, ct) = sk_body.split_at(CBC_BLOCK);
+    let plaintext = cbc_decrypt(enc, iv, ct)?;
+    let pad_len = *plaintext.last().ok_or(IkeError::Crypto("empty plaintext"))? as usize;
+    if pad_len + 1 > plaintext.len() {
+        return Err(IkeError::Crypto("pad length exceeds plaintext"));
+    }
+    Ok((first_inner, plaintext[..plaintext.len() - 1 - pad_len].to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +359,40 @@ mod tests {
             build_encrypted_gcm(header(), PayloadType::Nonce, &[], &short, &[0u8; 8]),
             Err(IkeError::Crypto(_))
         ));
+    }
+
+    #[test]
+    fn cbc_hmac_roundtrip_and_tamper() {
+        let enc = [0x11u8; 32];
+        let integ = [0x22u8; 32];
+        let key = SkKey::CbcHmac { enc: &enc, integ: &integ };
+        for len in [0usize, 1, 15, 16, 17, 100] {
+            let inner: Vec<u8> = (0..len as u8).collect();
+            let msg = build_encrypted(header(), PayloadType::Nonce, &inner, key, &[5u8; 8]).unwrap();
+            assert_eq!(IkeHeader::parse(&msg).unwrap().length as usize, msg.len());
+            let (first, out) = open_encrypted(&msg, key).unwrap();
+            assert_eq!(first, PayloadType::Nonce);
+            assert_eq!(out, inner, "len {len}");
+        }
+        let mut msg = build_encrypted(header(), PayloadType::Nonce, &[1, 2, 3], key, &[5u8; 8]).unwrap();
+        let n = msg.len();
+        msg[n - 20] ^= 1;
+        assert_eq!(open_encrypted(&msg, key).unwrap_err(), IkeError::BadIntegrity);
+        let other = [0x33u8; 32];
+        let msg = build_encrypted(header(), PayloadType::Nonce, &[1, 2, 3], key, &[5u8; 8]).unwrap();
+        assert_eq!(
+            open_encrypted(&msg, SkKey::CbcHmac { enc: &enc, integ: &other }).unwrap_err(),
+            IkeError::BadIntegrity
+        );
+    }
+
+    #[test]
+    fn cbc_iv_differs_per_seed() {
+        let enc = [0x11u8; 32];
+        let integ = [0x22u8; 32];
+        let key = SkKey::CbcHmac { enc: &enc, integ: &integ };
+        let a = build_encrypted(header(), PayloadType::Nonce, &[1], key, &[1u8; 8]).unwrap();
+        let b = build_encrypted(header(), PayloadType::Nonce, &[1], key, &[2u8; 8]).unwrap();
+        assert_ne!(a[32..48], b[32..48]);
     }
 }

@@ -39,7 +39,7 @@ use crate::ikev2::payload::{
 };
 use crate::role::Role;
 use crate::ikev2::sign::SigningKey;
-use crate::ikev2::sk::{build_encrypted_gcm, open_encrypted_gcm};
+use crate::ikev2::sk::{build_encrypted, open_encrypted};
 
 /// How the server (responder) authenticates *itself* in the EAP exchange
 /// (RFC 7296 §2.16 — its own AUTH, separate from the EAP/MSK exchange).
@@ -84,19 +84,6 @@ pub enum EapEvent {
 /// A decrypted message's payloads, each as `(type, raw body)`.
 type Payloads = Vec<(PayloadType, Vec<u8>)>;
 
-fn our_sk_e(sa: &CompletedSaInit) -> &[u8] {
-    match sa.role {
-        Role::Initiator => &sa.keys.sk_ei,
-        Role::Responder => &sa.keys.sk_er,
-    }
-}
-fn peer_sk_e(sa: &CompletedSaInit) -> &[u8] {
-    match sa.role {
-        Role::Initiator => &sa.keys.sk_er,
-        Role::Responder => &sa.keys.sk_ei,
-    }
-}
-
 fn full_tunnel_ts() -> Vec<u8> {
     TrafficSelectors { selectors: vec![TrafficSelector::ipv4_any()] }.to_bytes()
 }
@@ -116,13 +103,13 @@ fn build_sk(sa: &CompletedSaInit, msg_id: u32, is_response: bool, inner: &[(Payl
     };
     let first = first_payload_type(inner);
     let bytes = encode_payload_chain(inner);
-    build_encrypted_gcm(header, first, &bytes, our_sk_e(sa), iv)
+    build_encrypted(header, first, &bytes, sa.our_sk(), iv)
 }
 
 /// Collect a decrypted message's payloads plus its Message ID.
 fn decrypt(sa: &CompletedSaInit, message: &[u8]) -> Result<(u32, Payloads), IkeError> {
     let msg_id = IkeHeader::parse(message)?.message_id;
-    let (first, inner) = open_encrypted_gcm(message, peer_sk_e(sa))?;
+    let (first, inner) = open_encrypted(message, sa.peer_sk())?;
     let mut out = Vec::new();
     for p in payloads(first, &inner) {
         let p = p?;

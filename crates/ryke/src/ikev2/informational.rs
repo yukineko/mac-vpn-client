@@ -11,21 +11,7 @@ use crate::ikev2::message::{
     encode_payload_chain, first_payload_type, payloads, ExchangeType, Flags, IkeHeader, PayloadType,
 };
 use crate::role::Role;
-use crate::ikev2::sk::{build_encrypted_gcm, open_encrypted_gcm};
-
-fn our_sk_e(sa: &CompletedSaInit) -> &[u8] {
-    match sa.role {
-        Role::Initiator => &sa.keys.sk_ei,
-        Role::Responder => &sa.keys.sk_er,
-    }
-}
-
-fn peer_sk_e(sa: &CompletedSaInit) -> &[u8] {
-    match sa.role {
-        Role::Initiator => &sa.keys.sk_er,
-        Role::Responder => &sa.keys.sk_ei,
-    }
-}
+use crate::ikev2::sk::{build_encrypted, open_encrypted};
 
 fn informational_header(sa: &CompletedSaInit, message_id: u32, is_response: bool) -> IkeHeader {
     IkeHeader {
@@ -53,7 +39,7 @@ pub fn build_informational(
     let header = informational_header(sa, message_id, is_response);
     let first = first_payload_type(inner_payloads);
     let inner = encode_payload_chain(inner_payloads);
-    build_encrypted_gcm(header, first, &inner, our_sk_e(sa), iv)
+    build_encrypted(header, first, &inner, sa.our_sk(), iv)
 }
 
 /// A DPD liveness check: an empty INFORMATIONAL request. A live peer must reply
@@ -65,7 +51,7 @@ pub fn dpd_request(sa: &CompletedSaInit, message_id: u32, iv: &[u8; 8]) -> Resul
 /// Decrypt an INFORMATIONAL from the peer, returning its inner payloads as
 /// `(type, body)` pairs. An empty result is a DPD liveness probe/ack.
 pub fn open_informational(sa: &CompletedSaInit, message: &[u8]) -> Result<Vec<(PayloadType, Vec<u8>)>, IkeError> {
-    let (first, inner) = open_encrypted_gcm(message, peer_sk_e(sa))?;
+    let (first, inner) = open_encrypted(message, sa.peer_sk())?;
     let mut out = Vec::new();
     for payload in payloads(first, &inner) {
         let payload = payload?;
