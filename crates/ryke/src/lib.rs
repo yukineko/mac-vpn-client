@@ -81,7 +81,14 @@ pub use ikev2::payload::{
 };
 pub use ikev2::sign::{ExternalSigner, SigningKey, VerifyingKey};
 pub use role::Role;
-pub use ikev2::sk::{build_encrypted_gcm, open_encrypted_gcm};
+pub use ikev2::sk::{build_encrypted, build_encrypted_gcm, open_encrypted, open_encrypted_gcm, SkKey};
+pub use ikev2::eap_tls::{EapTlsPeer, TlsVersions};
+pub use ikev2::eap_tls_auth::{
+    aes256_sha256_modp2048_offer, EapTlsConfig, EapTlsEvent, EapTlsFailure, EapTlsInitiator,
+};
+pub use ikev2::eap_tls_client::{ConnectOptions, Received, Session as EapTlsSession};
+/// Re-exported so callers can build [`EapTlsConfig::tls`] without a direct dependency.
+pub use rustls;
 pub use ikev2::server::{Server, ServerEvent};
 pub use transport::{DriverError, UdpTransport};
 pub use tunnel::Tunnel;

@@ -70,6 +70,36 @@ pub struct CompletedSaInit {
     pub peer_signature_hashes: Vec<u16>,
 }
 
+impl CompletedSaInit {
+    /// The SK keys protecting messages *sent by* `sender`, tagged with the
+    /// negotiated suite (AES-GCM, or AES-CBC + HMAC-SHA2-256-128).
+    pub fn sk_key(&self, sender: Role) -> crate::ikev2::sk::SkKey<'_> {
+        use crate::ikev2::sk::SkKey;
+        let (enc, integ) = match sender {
+            Role::Initiator => (&self.keys.sk_ei, &self.keys.sk_ai),
+            Role::Responder => (&self.keys.sk_er, &self.keys.sk_ar),
+        };
+        if self.suite.integ_id.is_some() {
+            SkKey::CbcHmac { enc, integ }
+        } else {
+            SkKey::Gcm(enc)
+        }
+    }
+
+    /// Keys for messages we send.
+    pub fn our_sk(&self) -> crate::ikev2::sk::SkKey<'_> {
+        self.sk_key(self.role)
+    }
+
+    /// Keys for messages the peer sends.
+    pub fn peer_sk(&self) -> crate::ikev2::sk::SkKey<'_> {
+        self.sk_key(match self.role {
+            Role::Initiator => Role::Responder,
+            Role::Responder => Role::Initiator,
+        })
+    }
+}
+
 impl LocalSecret {
     /// Draw fresh ephemeral inputs from an entropy source. `nonce_len` must be
     /// ≥16 (RFC 7296 §2.10); 32 is a good default. The SPI is forced non-zero.
@@ -217,6 +247,15 @@ pub fn initiator_request(local: &LocalSecret, offer: &SecurityAssociation) -> Ve
     let public = group.public(&local.dh_private);
     let header = base_header(local.spi, 0, Flags { initiator: true, version: false, response: false });
     build_sa_init(header, offer, group.transform_id(), &public, &local.nonce, &[])
+}
+
+/// Like [`initiator_request`] but appending extra notifies (e.g. the NAT
+/// detection pair, RFC 7296 §2.23).
+pub fn initiator_request_with_notifies(local: &LocalSecret, offer: &SecurityAssociation, notifies: &[Notify]) -> Vec<u8> {
+    let group = offer_dh_group(offer);
+    let public = group.public(&local.dh_private);
+    let header = base_header(local.spi, 0, Flags { initiator: true, version: false, response: false });
+    build_sa_init(header, offer, group.transform_id(), &public, &local.nonce, notifies)
 }
 
 /// A COOKIE challenge policy (RFC 7296 §2.6) — return-routability against
