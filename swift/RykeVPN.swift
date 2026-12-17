@@ -133,6 +133,8 @@ public final class RykeEapTlsSession {
     ///   - clientChainDER: client certificate chain, DER, leaf first.
     ///   - rekeyChildAfterSeconds / rekeyIkeAfterSeconds: when the client rekeys the
     ///     CHILD SA / IKE SA by itself (0: the library default, 50 min / 7 h 30 min).
+    ///   - mobike: offer MOBIKE (RFC 4555) so that `updateAddress()` can keep the
+    ///     session after a network change, if the server accepts it.
     public static func connect(
         server: String,
         serverName: String,
@@ -145,6 +147,7 @@ public final class RykeEapTlsSession {
         attempts: UInt32 = 4,
         rekeyChildAfterSeconds: UInt32 = 0,
         rekeyIkeAfterSeconds: UInt32 = 0,
+        mobike: Bool = false,
         now: Date = Date()
     ) throws -> RykeEapTlsSession {
         var signer: SignerBox?
@@ -161,7 +164,9 @@ public final class RykeEapTlsSession {
         let ctx = signer.map { Unmanaged.passUnretained($0).toOpaque() }
         var info = RykeTunnelInfo()
         var out: OpaquePointer?
-        let flags: UInt32 = tls13 ? RYKE_EAP_TLS13 : 0
+        var flags: UInt32 = 0
+        if tls13 { flags |= RYKE_EAP_TLS13 }
+        if mobike { flags |= RYKE_EAP_MOBIKE }
 
         let rc: Int32 = server.withCString { cServer in
             serverName.withCString { cName in
@@ -223,6 +228,16 @@ public final class RykeEapTlsSession {
         case RYKE_ERR_BUFFER: throw RykeVPNError.bufferTooSmall(len)
         default: throw RykeVPNError.from(rc)
         }
+    }
+
+    /// After the local address changed (e.g. an NWPathMonitor update): move the
+    /// session to a new socket and tell the server with UPDATE_SA_ADDRESSES
+    /// (MOBIKE). Needs `mobike: true` at connect and a server that accepted it.
+    /// If this throws, treat the session as lost and connect again.
+    public func updateAddress() throws {
+        guard let raw else { throw RykeVPNError.closed("session disconnected") }
+        let rc = ryke_vpn_update_address(raw)
+        guard rc == RYKE_OK else { throw RykeVPNError.from(rc) }
     }
 
     /// Delete the IKE SA on the server (best effort) and release the session.
