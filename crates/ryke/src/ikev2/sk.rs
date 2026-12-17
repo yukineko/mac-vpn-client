@@ -169,13 +169,13 @@ pub enum SkKey<'a> {
     CbcHmac { enc: &'a [u8], integ: &'a [u8] },
 }
 
-const CBC_BLOCK: usize = 16;
-const HMAC_ICV_LEN: usize = 16;
+pub(crate) const CBC_BLOCK: usize = 16;
+pub(crate) const HMAC_ICV_LEN: usize = 16;
 
 /// The 16-byte CBC IV derived from the caller's 8 random bytes: the AES
 /// encryption of `iv8 ‖ 0⁸` under `SK_e` (NIST SP 800-38A App. C — an IV made
 /// by encrypting a nonce is unpredictable to anyone without the key).
-fn cbc_iv(enc: &[u8], iv8: &[u8; IV_LEN]) -> Result<[u8; CBC_BLOCK], IkeError> {
+pub(crate) fn cbc_iv(enc: &[u8], iv8: &[u8; IV_LEN]) -> Result<[u8; CBC_BLOCK], IkeError> {
     use aes::cipher::{BlockEncrypt, KeyInit as _};
     let cipher = aes::Aes256::new_from_slice(enc).map_err(|_| IkeError::Crypto("SK_e must be 32 bytes for AES-256-CBC"))?;
     let mut block = aes::Block::default();
@@ -184,7 +184,7 @@ fn cbc_iv(enc: &[u8], iv8: &[u8; IV_LEN]) -> Result<[u8; CBC_BLOCK], IkeError> {
     Ok(block.into())
 }
 
-fn hmac_icv(integ: &[u8], data: &[u8]) -> [u8; HMAC_ICV_LEN] {
+pub(crate) fn hmac_icv(integ: &[u8], data: &[u8]) -> [u8; HMAC_ICV_LEN] {
     use hmac::{Hmac, Mac};
     let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(integ).expect("HMAC takes any key length");
     mac.update(data);
@@ -194,7 +194,7 @@ fn hmac_icv(integ: &[u8], data: &[u8]) -> [u8; HMAC_ICV_LEN] {
     out
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
