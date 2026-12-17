@@ -82,11 +82,26 @@ let opts = ConnectOptions {
     force_natt: true,
     timeout: std::time::Duration::from_secs(3),
     attempts: 4,
+    rekey_child_after: DEFAULT_REKEY_CHILD_AFTER, // 50 分
+    rekey_ike_after: DEFAULT_REKEY_IKE_AFTER,     // 7 時間 30 分
 };
 let mut session = connect(&mut OsEntropy::new()?, &opts, cfg)?;
 // session.tunnel: 仮想 IP / DNS / TSr
 // session.send(ip_packet, 4) / session.recv(&mut entropy) / session.keepalive(..) / session.close(..)
 ```
+
+### 鍵更新 (rekey) と切断理由
+
+サーバーが `rekey=no` (CHILD は `lifetime=1h`、IKE は `ikelifetime=8h` で失効して削除される) でも接続を保つため、クライアントが自分で CHILD SA と IKE SA を鍵更新する。`recv` の呼び出しの中で時刻が来たら自動で実行されるので、呼び出し側は何もしなくてよい。時刻は `ConnectOptions::rekey_child_after` / `rekey_ike_after` (C ABI は `RykeEapTlsParams::rekey_child_after_s` / `rekey_ike_after_s`、0 で既定)。
+
+- CHILD SA: `N(REKEY_SA)+SA+Ni+KE+TSi+TSr`。TS は最初の IKE_AUTH で合意したものをそのまま使う。サーバーが `esp=...-modp2048!` だと DH の無い提案は NO_PROPOSAL_CHOSEN で拒否されるため、IKE と同じグループ (MODP-2048) の PFS を付ける。新 SA に切り替えてから旧 SA を DELETE し、旧 SA の受信側は数秒だけ残す。
+- IKE SA: `SA+Ni+KE` で新 IKE SA を作り、`SKEYSEED = prf(SK_d(旧), g^ir | Ni | Nr)` で鍵を導出。CHILD SA は引き継ぎ、Message ID は新 IKE SA で 0 から。旧 IKE SA は旧鍵で DELETE する。
+- 鍵更新の応答待ちの間に届いた ESP は捨てずに溜め、旧 SA・新 SA どちらの SPI でも受ける。サーバーの DPD などもその間に答える。
+- 鍵更新に失敗したら (拒否・無応答) 再試行せず `Received::Closed(CloseReason::RekeyFailed(..))` (C ABI は `RYKE_ERR_CLOSED` と `ryke_vpn_last_error` の文字列)。
+- サーバーからの CREATE_CHILD_SA は `NO_ADDITIONAL_SAS` で断る。
+- サーバーの DELETE は `CloseReason` で区別する: `PeerDeletedIkeSa` (IKE SA 全体)、`PeerDeletedChildSa` (CHILD SA だけ)。サーバーは理由を伝えないので、接続からの経過時間とサーバーから最後に何か届いてからの時間を付ける (失効か無通信削除かの手掛かり)。鍵更新済みの旧 CHILD SA の DELETE は切断扱いにしない。
+
+`examples/eap_tls_connect` は `--rekey-child-after <秒>` / `--rekey-ike-after <秒>` で時刻を縮められ、`--stay` の間は 5 秒ごとに ping して SPI の変化 (= 鍵更新) を表示する。
 
 失敗時の `EapTlsFailure` は理由を文字列で持つ(例: `server returned NO_PROPOSAL_CHOSEN (14)`、`server sent EAP-Failure ...`)。
 
@@ -151,5 +166,5 @@ Linux 上で作った macOS 版は strip しておらず、Mac 上でのリン�
 ## 未対応・制限
 
 - IKE メッセージの分割(RFC 7383)は**受信側だけ**対応(AES-CBC + HMAC-SHA2、GCM とも)。`IKE_SA_INIT` で N(IKEV2_FRAGMENTATION_SUPPORTED) を送り、サーバーが SKF に分割した IKE_AUTH の各応答・INFORMATIONAL を、順不同・重複を許して 1 断片ずつ ICV 検証しながら集めて再構成する。欠けたときは要求の再送でサーバーに全断片を再送させる。クライアントが送る側の分割は未実装(EAP-TLS の応答は 1000 バイト区切りで小さい)
-- CREATE_CHILD_SA による rekey の CBC 対応(サーバーが `rekey=no` なら影響なし)
+- 鍵更新はクライアント起点のみ(上記)。サーバー起点の CREATE_CHILD_SA は断る。鍵更新の失敗は再試行しない。実サーバーでは `--rekey-*-after` で縮めた間隔 (20 秒 / 60 秒) で動作を確認したが、既定の 50 分 / 7 時間 30 分を実時間で通したことと、サーバー側の 1 時間 / 8 時間で本当に失効するかは未確認
 - サーバー証明書の失効確認(CRL / OCSP)はクライアント側では行わない

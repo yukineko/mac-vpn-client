@@ -88,6 +88,10 @@ pub struct TunnelConfig {
     pub dns: Vec<Ipv4Addr>,
     /// TSr as IPv4 `(start, end)` ranges.
     pub remote_ts: Vec<(Ipv4Addr, Ipv4Addr)>,
+    /// The Traffic Selectors the responder agreed to in `IKE_AUTH`, as sent
+    /// (TSi, TSr). A CHILD SA rekey proposes exactly these again.
+    pub child_tsi: Vec<TrafficSelector>,
+    pub child_tsr: Vec<TrafficSelector>,
 }
 
 /// What a responder hands the client (server-side counterpart of [`TunnelConfig`]).

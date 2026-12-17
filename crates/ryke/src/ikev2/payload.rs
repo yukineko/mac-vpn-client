@@ -560,6 +560,7 @@ pub mod notify_type {
     // Errors
     pub const INVALID_KE_PAYLOAD: u16 = 17;
     pub const NO_PROPOSAL_CHOSEN: u16 = 14;
+    pub const NO_ADDITIONAL_SAS: u16 = 35;
     pub const AUTHENTICATION_FAILED: u16 = 24;
     pub const TS_UNACCEPTABLE: u16 = 38;
     // Status

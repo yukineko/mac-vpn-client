@@ -1,8 +1,12 @@
 //! A blocking EAP-TLS IKEv2 client session over UDP with NAT traversal —
 //! `IKE_SA_INIT` on :500, then (NAT-T) everything on :4500, plus a userspace
 //! ESP data plane and the INFORMATIONAL housekeeping a long-lived client needs
-//! (answering DPD, NAT keepalives, deleting the SA on close).
+//! (answering DPD, NAT keepalives, deleting the SA on close), and the
+//! client-initiated rekeying of the CHILD SA and the IKE SA
+//! (see [`crate::ikev2::session_rekey`]).
 
+use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -17,11 +21,26 @@ use crate::ikev2::ike_auth::TunnelConfig;
 use crate::ikev2::informational::{build_informational, inner_payloads};
 use crate::ikev2::message::{payloads, ExchangeType, IkeHeader, PayloadType};
 use crate::ikev2::natt::{self, unwrap_ike_4500, wrap_ike_4500};
-use crate::ikev2::payload::{notify_type, Delete, Notify, SecurityAssociation};
+use crate::ikev2::payload::{notify_type, protocol_id, Delete, Notify, SecurityAssociation};
 use crate::role::Role;
 
-const NONCE_LEN: usize = 32;
+pub(crate) const NONCE_LEN: usize = 32;
 const NATT_PORT: u16 = 4500;
+
+/// When the client rekeys the CHILD SA by itself unless told otherwise.
+///
+/// The server's CHILD SA lifetime is `lifetime=1h` and it does not rekey on its
+/// own (`rekey=no`): it deletes the SA when the lifetime is up. 50 minutes
+/// leaves 10 minutes (more than the 4 attempts x 3 s retransmission budget
+/// many times over) for the rekey to be retried by the caller's reconnect
+/// logic before the old SA disappears.
+pub const DEFAULT_REKEY_CHILD_AFTER: Duration = Duration::from_secs(50 * 60);
+
+/// When the client rekeys the IKE SA by itself unless told otherwise.
+///
+/// The server's IKE SA lifetime is `ikelifetime=8h`, again without server-side
+/// rekeying. 7 h 30 min leaves 30 minutes of margin.
+pub const DEFAULT_REKEY_IKE_AFTER: Duration = Duration::from_secs(7 * 3600 + 30 * 60);
 
 /// Connection options.
 pub struct ConnectOptions {
@@ -36,6 +55,46 @@ pub struct ConnectOptions {
     /// Per-attempt response timeout, and the number of attempts per request.
     pub timeout: Duration,
     pub attempts: u32,
+    /// How long after the connection (and after each rekey) the client rekeys
+    /// the CHILD SA / the IKE SA by itself, inside [`Session::recv`].
+    /// See [`DEFAULT_REKEY_CHILD_AFTER`] / [`DEFAULT_REKEY_IKE_AFTER`].
+    pub rekey_child_after: Duration,
+    pub rekey_ike_after: Duration,
+}
+
+/// Why a session ended (carried by [`Received::Closed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The server deleted the IKE SA (and with it every CHILD SA). The server
+    /// does not say why: IKE SA lifetime expiry, an inactivity timeout and an
+    /// administrative close all look the same, so the session age and the time
+    /// since the last datagram from the server are reported to tell them apart.
+    PeerDeletedIkeSa { session_age: Duration, idle: Duration },
+    /// The server deleted our CHILD SA (the IKE SA is still up, but there is
+    /// no tunnel any more): CHILD SA lifetime expiry or an inactivity timeout.
+    PeerDeletedChildSa { session_age: Duration, idle: Duration },
+    /// The client's own CHILD SA or IKE SA rekey failed.
+    RekeyFailed(String),
+}
+
+impl fmt::Display for CloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CloseReason::PeerDeletedIkeSa { session_age, idle } => write!(
+                f,
+                "server deleted the IKE SA after {}s (no traffic from the server for {}s; the server gives no reason: IKE lifetime expiry, inactivity timeout or administrative close)",
+                session_age.as_secs(),
+                idle.as_secs()
+            ),
+            CloseReason::PeerDeletedChildSa { session_age, idle } => write!(
+                f,
+                "server deleted the CHILD SA after {}s (no traffic from the server for {}s; the server gives no reason: CHILD lifetime expiry or inactivity timeout)",
+                session_age.as_secs(),
+                idle.as_secs()
+            ),
+            CloseReason::RekeyFailed(why) => write!(f, "rekey failed: {why}"),
+        }
+    }
 }
 
 /// What a call to [`Session::recv`] produced.
@@ -45,8 +104,9 @@ pub enum Received {
     Packet(Vec<u8>, u8),
     /// An IKE message was handled internally (DPD answered, …).
     Control,
-    /// The server deleted the IKE SA (or the CHILD SA): the session is over.
-    Closed,
+    /// The server deleted the IKE SA or the CHILD SA, or a rekey failed: the
+    /// session is over.
+    Closed(CloseReason),
     /// Nothing arrived within the read timeout.
     Timeout,
 }
@@ -65,14 +125,32 @@ pub struct Session {
     /// The server announced N(IKEV2_FRAGMENTATION_SUPPORTED) in `IKE_SA_INIT`.
     pub peer_fragmentation: bool,
     /// Collects `SKF` fragments of the server's INFORMATIONAL requests.
-    reasm: Reassembler,
-    socket: UdpSocket,
+    pub(crate) reasm: Reassembler,
+    pub(crate) socket: UdpSocket,
     /// Next Message ID for requests *we* initiate.
-    next_req_id: u32,
+    pub(crate) next_req_id: u32,
     last_keepalive: Instant,
+    /// Retransmission policy for the exchanges the session starts itself.
+    pub(crate) timeout: Duration,
+    pub(crate) attempts: u32,
+    /// Rekey intervals and the next due times.
+    pub(crate) rekey_child_after: Duration,
+    pub(crate) rekey_ike_after: Duration,
+    pub(crate) child_rekey_at: Instant,
+    pub(crate) ike_rekey_at: Instant,
+    /// Inner packets received while a rekey exchange was waiting for its response.
+    pub(crate) pending: VecDeque<(Vec<u8>, u8)>,
+    /// CHILD SAs replaced by a rekey whose inbound side still accepts packets
+    /// until the given time (the peer may still have some in flight).
+    pub(crate) retired: Vec<(ChildSa, Instant)>,
+    /// The caller's receive timeout (None: block).
+    pub(crate) read_timeout: Option<Duration>,
+    pub(crate) connected_at: Instant,
+    /// When the server last sent us ESP data or an IKE message other than a DELETE.
+    pub(crate) last_inbound: Instant,
 }
 
-fn io_fail(e: io::Error) -> EapTlsFailure {
+pub(crate) fn io_fail(e: io::Error) -> EapTlsFailure {
     EapTlsFailure(format!("network: {e}"))
 }
 
@@ -224,6 +302,17 @@ pub fn connect(
         socket: sock,
         next_req_id: msg_id + 1,
         last_keepalive: Instant::now(),
+        timeout: opts.timeout,
+        attempts: opts.attempts,
+        rekey_child_after: opts.rekey_child_after,
+        rekey_ike_after: opts.rekey_ike_after,
+        child_rekey_at: Instant::now() + opts.rekey_child_after,
+        ike_rekey_at: Instant::now() + opts.rekey_ike_after,
+        pending: VecDeque::new(),
+        retired: Vec::new(),
+        read_timeout: None,
+        connected_at: Instant::now(),
+        last_inbound: Instant::now(),
     })
 }
 
@@ -262,8 +351,13 @@ impl Session {
         self.socket.local_addr()
     }
 
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(d)
+    /// How long [`Session::recv`] waits for a datagram (None: until one
+    /// arrives). It never waits past the next rekey time: rekeying happens
+    /// inside `recv`, so a call that is due to rekey returns `Timeout` early
+    /// and the next call rekeys.
+    pub fn set_read_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
+        self.read_timeout = d;
+        Ok(())
     }
 
     /// Encrypt and send one inner IP packet (`next_header` 4 = IPv4).
@@ -285,7 +379,18 @@ impl Session {
 
     /// Receive one datagram: decrypt ESP, or handle an IKE message (answer the
     /// server's DPD / INFORMATIONAL requests). Times out per the read timeout.
+    ///
+    /// When the CHILD SA or IKE SA rekey time has come, the rekey runs first,
+    /// inside this call. ESP that arrives while a rekey exchange waits for its
+    /// response is not lost: it is queued and returned by the following calls.
     pub fn recv(&mut self, entropy: &mut impl Entropy) -> Result<Received, EapTlsFailure> {
+        if let Some(why) = self.run_due_rekeys(entropy) {
+            return Ok(Received::Closed(why));
+        }
+        if let Some((inner, nh)) = self.pending.pop_front() {
+            return Ok(Received::Packet(inner, nh));
+        }
+        self.apply_read_timeout()?;
         let mut buf = vec![0u8; 65535];
         let (n, from) = match self.socket.recv_from(&mut buf) {
             Ok(x) => x,
@@ -306,33 +411,98 @@ impl Session {
                 return self.handle_ike(ike, entropy).or(Ok(Received::Control));
             }
         } else if d.len() >= IkeHeader::LEN && d[..8] == self.sa.spi_i.to_be_bytes() {
-            // Without NAT-T, IKE and (in this userspace data plane) ESP share the
-            // socket: an IKE message starts with our IKE SPI, ESP with our ESP SPI.
             return self.handle_ike(d, entropy).or(Ok(Received::Control));
         }
-        // Undecryptable / replayed ESP is dropped, not fatal.
-        match self.child.inbound.open(d) {
-            Ok((inner, nh)) => Ok(Received::Packet(inner, nh)),
-            Err(_) => Ok(Received::Control),
+        // Undecryptable / replayed ESP, or ESP on an unknown SPI, is dropped, not fatal.
+        Ok(match self.open_esp(d) {
+            Some((inner, nh)) => Received::Packet(inner, nh),
+            None => Received::Control,
+        })
+    }
+
+    /// Decrypt an ESP datagram with the current CHILD SA, or with one a rekey
+    /// replaced a moment ago (the peer may still have packets in flight on it).
+    pub(crate) fn open_esp(&mut self, d: &[u8]) -> Option<(Vec<u8>, u8)> {
+        let spi = u32::from_be_bytes(d.get(..4)?.try_into().ok()?);
+        let now = Instant::now();
+        self.retired.retain(|(_, until)| *until > now);
+        let child = if spi == self.child.inbound.spi() {
+            &self.child
+        } else {
+            &self.retired.iter().find(|(c, _)| c.inbound.spi() == spi)?.0
+        };
+        let opened = child.inbound.open(d).ok()?;
+        self.last_inbound = now;
+        Some(opened)
+    }
+
+    /// Handle one IKE message from the server (a request under the current IKE SA).
+    pub(crate) fn handle_ike(&mut self, msg: &[u8], entropy: &mut impl Entropy) -> Result<Received, EapTlsFailure> {
+        let h = IkeHeader::parse(msg)?;
+        if h.initiator_spi != self.sa.spi_i || h.flags.response {
+            return Ok(Received::Control);
+        }
+        match h.exchange_type {
+            ExchangeType::Informational => self.handle_informational(msg, entropy),
+            ExchangeType::CreateChildSa => self.refuse_create_child_sa(&h, entropy),
+            _ => Ok(Received::Control),
         }
     }
 
-    fn handle_ike(&mut self, msg: &[u8], entropy: &mut impl Entropy) -> Result<Received, EapTlsFailure> {
+    /// The server's INFORMATIONAL request: DPD (answer it), or a DELETE (the
+    /// reason the session is over, see [`CloseReason`]).
+    fn handle_informational(&mut self, msg: &[u8], entropy: &mut impl Entropy) -> Result<Received, EapTlsFailure> {
         let h = IkeHeader::parse(msg)?;
-        if h.initiator_spi != self.sa.spi_i || h.flags.response || h.exchange_type != ExchangeType::Informational {
-            return Ok(Received::Control);
-        }
         let Some(dec) = self.reasm.feed(msg, self.sa.peer_sk())? else {
             return Ok(Received::Control); // more fragments to come
         };
         let inner = inner_payloads(dec.first, &dec.inner)?;
-        let closed = inner.iter().any(|(t, _)| *t == PayloadType::Delete);
+        let deletes: Vec<Delete> =
+            inner.iter().filter(|(t, _)| *t == PayloadType::Delete).filter_map(|(_, d)| Delete::parse(d).ok()).collect();
+        let ike_deleted = deletes.iter().any(|d| d.protocol_id == protocol_id::IKE);
+        // The ESP SPIs in a DELETE are the sender's inbound SPIs, i.e. our outbound
+        // ones. Our current CHILD SA ends the tunnel; one a rekey replaced does not.
+        // The answer names our SPI of each SA that was deleted.
+        let (mut child_deleted, mut ours) = (false, Vec::new());
+        for spi in deletes.iter().filter(|d| d.protocol_id == protocol_id::ESP).flat_map(|d| d.spis.iter().copied()) {
+            if spi == self.peer_spi {
+                child_deleted = true;
+                ours.push(self.local_spi);
+            } else if let Some(i) = self.retired.iter().position(|(c, _)| c.outbound.spi() == spi) {
+                ours.push(self.retired.remove(i).0.inbound.spi());
+            }
+        }
+        let answer: Vec<(PayloadType, Vec<u8>)> = if ours.is_empty() || ike_deleted {
+            Vec::new()
+        } else {
+            vec![(PayloadType::Delete, Delete::esp(ours).to_bytes())]
+        };
         let mut iv = [0u8; 8];
         entropy.fill(&mut iv);
-        let resp = build_informational(&self.sa, h.message_id, true, &[], &iv)?;
+        let resp = build_informational(&self.sa, h.message_id, true, &answer, &iv)?;
         let wire = if self.natt { wrap_ike_4500(&resp) } else { resp };
         self.socket.send_to(&wire, self.peer).map_err(io_fail)?;
-        Ok(if closed { Received::Closed } else { Received::Control })
+        let (session_age, idle) = (self.connected_at.elapsed(), self.last_inbound.elapsed());
+        if ike_deleted {
+            return Ok(Received::Closed(CloseReason::PeerDeletedIkeSa { session_age, idle }));
+        }
+        if child_deleted {
+            return Ok(Received::Closed(CloseReason::PeerDeletedChildSa { session_age, idle }));
+        }
+        self.last_inbound = Instant::now();
+        Ok(Received::Control)
+    }
+
+    /// Answer a server-initiated `CREATE_CHILD_SA` with N(NO_ADDITIONAL_SAS)
+    /// (RFC 7296 §1.3): this client only rekeys on its own initiative.
+    fn refuse_create_child_sa(&mut self, h: &IkeHeader, entropy: &mut impl Entropy) -> Result<Received, EapTlsFailure> {
+        let mut iv = [0u8; 8];
+        entropy.fill(&mut iv);
+        let no_sas = Notify { protocol_id: 0, spi: Vec::new(), notify_type: notify_type::NO_ADDITIONAL_SAS, data: Vec::new() };
+        let resp = crate::ikev2::initiator_rekey::build_create_child_sa_error(&self.sa, h.message_id, &no_sas, &iv)?;
+        let wire = if self.natt { wrap_ike_4500(&resp) } else { resp };
+        self.socket.send_to(&wire, self.peer).map_err(io_fail)?;
+        Ok(Received::Control)
     }
 
     /// Delete the IKE SA (best effort; does not wait for the response).

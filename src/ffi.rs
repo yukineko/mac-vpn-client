@@ -101,6 +101,10 @@ pub struct RykeEapTlsParams {
     pub attempts: u32,
     /// `RYKE_EAP_*` bits.
     pub flags: u32,
+    /// Seconds after which the client rekeys the CHILD SA / the IKE SA by itself
+    /// (0: the library default, 50 min / 7 h 30 min).
+    pub rekey_child_after_s: u32,
+    pub rekey_ike_after_s: u32,
 }
 
 #[repr(C)]
@@ -355,6 +359,15 @@ fn split_der_certs(mut der: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// `secs` seconds, or `default` when `secs` is 0.
+fn secs_or(secs: u32, default: Duration) -> Duration {
+    if secs == 0 {
+        default
+    } else {
+        Duration::from_secs(secs as u64)
+    }
+}
+
 unsafe fn connect_eap_tls_inner(
     params: *const RykeEapTlsParams,
     out_session: *mut *mut RykeSession,
@@ -425,6 +438,8 @@ unsafe fn connect_eap_tls_inner(
         force_natt: p.flags & RYKE_EAP_NO_FORCE_NATT == 0,
         timeout: Duration::from_millis(if p.timeout_ms == 0 { 3000 } else { p.timeout_ms as u64 }),
         attempts: if p.attempts == 0 { 4 } else { p.attempts },
+        rekey_child_after: secs_or(p.rekey_child_after_s, ryke::DEFAULT_REKEY_CHILD_AFTER),
+        rekey_ike_after: secs_or(p.rekey_ike_after_s, ryke::DEFAULT_REKEY_IKE_AFTER),
     };
     let mut entropy = match OsEntropy::new() {
         Ok(e) => e,
@@ -550,7 +565,7 @@ fn eap_recv(s: &mut ryke::EapTlsSession, entropy: &mut OsEntropy, timeout_ms: u3
         }
         match s.recv(entropy) {
             Ok(Received::Packet(p, _)) => return Ok(p),
-            Ok(Received::Closed) => return Err(fail(RYKE_ERR_CLOSED, "server deleted the SA")),
+            Ok(Received::Closed(why)) => return Err(fail(RYKE_ERR_CLOSED, &why.to_string())),
             Ok(Received::Control | Received::Timeout) => continue,
             Err(e) => return Err(fail(RYKE_ERR_IKE, &e.0)),
         }
