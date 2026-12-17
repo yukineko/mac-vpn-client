@@ -1,11 +1,14 @@
 //! The initiator's side of `CREATE_CHILD_SA` rekeying (RFC 7296 §1.3.2, §1.3.3,
 //! §2.8), for either IKE suite (AES-GCM, or AES-CBC + HMAC-SHA2-256-128).
 //!
-//! CHILD SA rekey (no PFS):
+//! CHILD SA rekey, with PFS in the IKE suite's DH group (a server configured
+//! `esp=aes256-sha256-modp2048!` accepts no ESP proposal without that group and
+//! answers NO_PROPOSAL_CHOSEN):
 //!
 //! ```text
-//! Initiator → SK { N(REKEY_SA, SPI of the SA being rekeyed), SA, Ni, TSi, TSr }
-//! Responder → SK { SA, Nr, TSi, TSr }
+//! Initiator → SK { N(REKEY_SA, SPI of the SA being rekeyed), SA(+DH), Ni, KEi, TSi, TSr }
+//! Responder → SK { SA(+DH), Nr, KEr, TSi, TSr }
+//! KEYMAT = prf+(SK_d, g^ir(new) | Ni | Nr)
 //! ```
 //!
 //! IKE SA rekey:
@@ -27,7 +30,8 @@ use crate::ikev2::exchange::CompletedSaInit;
 use crate::ikev2::message::{encode_payload_chain, first_payload_type, payloads, ExchangeType, Flags, IkeHeader, PayloadType};
 use crate::ikev2::negotiate;
 use crate::ikev2::payload::{
-    notify_type, protocol_id, KeyExchange, Notify, SecurityAssociation, TrafficSelector, TrafficSelectors,
+    notify_type, protocol_id, transform_type, KeyExchange, Notify, SecurityAssociation, TrafficSelector,
+    TrafficSelectors, Transform,
 };
 use crate::ikev2::sk::build_encrypted;
 use crate::role::Role;
@@ -68,6 +72,16 @@ pub(crate) fn build_create_child_sa_error(
     build_encrypted(header, first_payload_type(&inner), &encode_payload_chain(&inner), sa.our_sk(), iv)
 }
 
+/// The `ni` argument for [`crate::esp::ChildSa::derive_cbc_hmac`] /
+/// [`crate::esp::ChildSa::derive`] on a PFS rekey: those compute
+/// `prf+(SK_d, ni | nr)` while RFC 7296 §2.17 wants `g^ir | Ni | Nr`, so the
+/// shared secret is prepended to `Ni`.
+pub fn pfs_ni(shared: &[u8], ni: &[u8]) -> Vec<u8> {
+    let mut v = shared.to_vec();
+    v.extend_from_slice(ni);
+    v
+}
+
 /// A CHILD SA rekey request. `rekeyed_spi` is the SPI of the SA being rekeyed as
 /// *we* receive on it (our inbound SPI), `new_spi` our inbound SPI of the new
 /// SA, `ni` a fresh nonce. `tsi` / `tsr` are the Traffic Selectors `IKE_AUTH`
@@ -78,10 +92,19 @@ pub fn child_rekey_request(
     rekeyed_spi: u32,
     new_spi: u32,
     ni: &[u8],
+    dh_private: &[u8; 32],
     tsi: &[TrafficSelector],
     tsr: &[TrafficSelector],
     iv: &[u8; 8],
 ) -> Result<Vec<u8>, IkeError> {
+    let group = DhGroup::from_transform_id(sa.suite.dh_id).ok_or(IkeError::NoProposalChosen)?;
+    let mut offer = esp_offer_for(sa, new_spi);
+    offer.proposals[0].transforms.push(Transform {
+        transform_type: transform_type::DH,
+        transform_id: sa.suite.dh_id,
+        key_length: None,
+    });
+    let ke = KeyExchange { dh_group: sa.suite.dh_id, data: group.public(dh_private) };
     let rekey = Notify {
         protocol_id: protocol_id::ESP,
         spi: rekeyed_spi.to_be_bytes().to_vec(),
@@ -90,8 +113,9 @@ pub fn child_rekey_request(
     };
     let inner = vec![
         (PayloadType::Notify, rekey.to_bytes()),
-        (PayloadType::SecurityAssociation, esp_offer_for(sa, new_spi).to_bytes()),
+        (PayloadType::SecurityAssociation, offer.to_bytes()),
         (PayloadType::Nonce, ni.to_vec()),
+        (PayloadType::KeyExchange, ke.to_bytes()),
         (PayloadType::TrafficSelectorInitiator, TrafficSelectors { selectors: tsi.to_vec() }.to_bytes()),
         (PayloadType::TrafficSelectorResponder, TrafficSelectors { selectors: tsr.to_vec() }.to_bytes()),
     ];
@@ -104,6 +128,8 @@ pub struct ChildRekeyResponse {
     /// The responder's inbound SPI of the new SA (our outbound SPI).
     pub peer_spi: u32,
     pub nr: Vec<u8>,
+    /// The PFS shared secret g^ir.
+    pub shared: Vec<u8>,
 }
 
 /// An error Notify in a response, as text (`NO_PROPOSAL_CHOSEN (14)`).
@@ -115,12 +141,14 @@ fn error_notify_text(n: &Notify) -> String {
 /// payload, or Traffic Selectors other than the ones we proposed make it an
 /// error (the reason is in the text).
 pub fn parse_child_rekey_response(
+    ike: &CompletedSaInit,
+    dh_private: &[u8; 32],
     first: PayloadType,
     inner: &[u8],
     tsi: &[TrafficSelector],
     tsr: &[TrafficSelector],
 ) -> Result<ChildRekeyResponse, EapTlsFailure> {
-    let (mut sa, mut nr, mut got_tsi, mut got_tsr) = (None, None, None, None);
+    let (mut sa, mut nr, mut ke, mut got_tsi, mut got_tsr) = (None, None, None, None, None);
     for p in payloads(first, inner) {
         let p = p?;
         match p.payload_type {
@@ -132,14 +160,20 @@ pub fn parse_child_rekey_response(
             }
             PayloadType::SecurityAssociation => sa = Some(SecurityAssociation::parse(p.data)?),
             PayloadType::Nonce => nr = Some(p.data.to_vec()),
+            PayloadType::KeyExchange => ke = Some(KeyExchange::parse(p.data)?),
             PayloadType::TrafficSelectorInitiator => got_tsi = Some(TrafficSelectors::parse(p.data)?.selectors),
             PayloadType::TrafficSelectorResponder => got_tsr = Some(TrafficSelectors::parse(p.data)?.selectors),
             _ => {}
         }
     }
-    let (Some(sa), Some(nr)) = (sa, nr) else {
-        return fail("CHILD SA rekey response lacks SA or Nonce");
+    let (Some(sa), Some(nr), Some(ke)) = (sa, nr, ke) else {
+        return fail("CHILD SA rekey response lacks SA, Nonce or KE");
     };
+    if ke.dh_group != ike.suite.dh_id {
+        return Err(IkeError::DhGroupMismatch { expected: ike.suite.dh_id, got: ke.dh_group }.into());
+    }
+    let group = DhGroup::from_transform_id(ike.suite.dh_id).ok_or(IkeError::NoProposalChosen)?;
+    let shared = group.shared(dh_private, &ke.data)?;
     let Some(proposal) = sa.proposals.first() else {
         return fail("CHILD SA rekey response has no proposal");
     };
@@ -149,7 +183,7 @@ pub fn parse_child_rekey_response(
     if got_tsi.as_deref() != Some(tsi) || got_tsr.as_deref() != Some(tsr) {
         return fail("server changed the traffic selectors in the CHILD SA rekey");
     }
-    Ok(ChildRekeyResponse { peer_spi: u32::from_be_bytes(proposal.spi[..4].try_into().unwrap()), nr })
+    Ok(ChildRekeyResponse { peer_spi: u32::from_be_bytes(proposal.spi[..4].try_into().unwrap()), nr, shared })
 }
 
 /// An IKE SA rekey request proposing the current suite, our new IKE SPI
@@ -277,7 +311,7 @@ mod tests {
         let (i, r) = sa_pair();
         let tsi = vec![host([10, 0, 0, 5])];
         let tsr = vec![TrafficSelector::ipv4_any()];
-        let msg = child_rekey_request(&i, 3, 0x1111, 0x2222, &[0xAB; 32], &tsi, &tsr, &[1u8; 8]).unwrap();
+        let msg = child_rekey_request(&i, 3, 0x1111, 0x2222, &[0xAB; 32], &DH_I, &tsi, &tsr, &[1u8; 8]).unwrap();
         let h = IkeHeader::parse(&msg).unwrap();
         assert_eq!((h.exchange_type, h.message_id, h.flags.initiator, h.flags.response), (ExchangeType::CreateChildSa, 3, true, false));
         let ps = open_payloads(&r, &msg);
@@ -285,16 +319,24 @@ mod tests {
         assert_eq!((n.notify_type, n.protocol_id, n.spi), (notify_type::REKEY_SA, protocol_id::ESP, 0x1111u32.to_be_bytes().to_vec()));
         let sa = SecurityAssociation::parse(find(&ps, PayloadType::SecurityAssociation)).unwrap();
         assert_eq!(sa.proposals[0].spi, 0x2222u32.to_be_bytes());
-        assert_eq!(sa.proposals[0].transforms, esp_offer_for(&i, 0).proposals[0].transforms);
+        let mut want = esp_offer_for(&i, 0).proposals[0].transforms.clone();
+        want.push(Transform { transform_type: transform_type::DH, transform_id: 14, key_length: None });
+        assert_eq!(sa.proposals[0].transforms, want, "ESP proposal with the PFS group");
         assert_eq!(find(&ps, PayloadType::Nonce), &[0xAB; 32]);
+        let ke = KeyExchange::parse(find(&ps, PayloadType::KeyExchange)).unwrap();
+        assert_eq!((ke.dh_group, ke.data.len()), (14, 256));
         assert_eq!(TrafficSelectors::parse(find(&ps, PayloadType::TrafficSelectorInitiator)).unwrap().selectors, tsi);
         assert_eq!(TrafficSelectors::parse(find(&ps, PayloadType::TrafficSelectorResponder)).unwrap().selectors, tsr);
     }
+
+    const DH_I: [u8; 32] = [6u8; 32];
+    const DH_R: [u8; 32] = [8u8; 32];
 
     fn child_response(extra: Vec<(PayloadType, Vec<u8>)>, tsi: &[TrafficSelector], tsr: &[TrafficSelector]) -> (PayloadType, Vec<u8>) {
         let mut inner = extra;
         inner.push((PayloadType::SecurityAssociation, esp_offer_for(&sa_pair().0, 0x7777).to_bytes()));
         inner.push((PayloadType::Nonce, vec![0xCD; 32]));
+        inner.push((PayloadType::KeyExchange, KeyExchange { dh_group: 14, data: DhGroup::Modp2048.public(&DH_R) }.to_bytes()));
         inner.push((PayloadType::TrafficSelectorInitiator, TrafficSelectors { selectors: tsi.to_vec() }.to_bytes()));
         inner.push((PayloadType::TrafficSelectorResponder, TrafficSelectors { selectors: tsr.to_vec() }.to_bytes()));
         (first_payload_type(&inner), encode_payload_chain(&inner))
@@ -304,8 +346,9 @@ mod tests {
     fn child_response_gives_peer_spi_and_nonce() {
         let (tsi, tsr) = (vec![host([10, 0, 0, 5])], vec![TrafficSelector::ipv4_any()]);
         let (first, inner) = child_response(vec![], &tsi, &tsr);
-        let r = parse_child_rekey_response(first, &inner, &tsi, &tsr).unwrap();
-        assert_eq!(r, ChildRekeyResponse { peer_spi: 0x7777, nr: vec![0xCD; 32] });
+        let r = parse_child_rekey_response(&sa_pair().0, &DH_I, first, &inner, &tsi, &tsr).unwrap();
+        let g_ir = DhGroup::Modp2048.shared(&DH_I, &DhGroup::Modp2048.public(&DH_R)).unwrap();
+        assert_eq!(r, ChildRekeyResponse { peer_spi: 0x7777, nr: vec![0xCD; 32], shared: g_ir });
     }
 
     #[test]
@@ -313,7 +356,7 @@ mod tests {
         let (tsi, tsr) = (vec![host([10, 0, 0, 5])], vec![TrafficSelector::ipv4_any()]);
         let n = Notify { protocol_id: 0, spi: vec![], notify_type: notify_type::NO_PROPOSAL_CHOSEN, data: vec![] };
         let inner = vec![(PayloadType::Notify, n.to_bytes())];
-        let e = parse_child_rekey_response(first_payload_type(&inner), &encode_payload_chain(&inner), &tsi, &tsr).unwrap_err();
+        let e = parse_child_rekey_response(&sa_pair().0, &DH_I, first_payload_type(&inner), &encode_payload_chain(&inner), &tsi, &tsr).unwrap_err();
         assert!(e.0.contains("NO_PROPOSAL_CHOSEN") && e.0.contains("CHILD SA rekey"), "{}", e.0);
     }
 
@@ -321,7 +364,7 @@ mod tests {
     fn child_response_with_changed_ts_is_refused() {
         let (tsi, tsr) = (vec![host([10, 0, 0, 5])], vec![TrafficSelector::ipv4_any()]);
         let (first, inner) = child_response(vec![], &[host([10, 0, 0, 6])], &tsr);
-        let e = parse_child_rekey_response(first, &inner, &tsi, &tsr).unwrap_err();
+        let e = parse_child_rekey_response(&sa_pair().0, &DH_I, first, &inner, &tsi, &tsr).unwrap_err();
         assert!(e.0.contains("traffic selectors"), "{}", e.0);
     }
 

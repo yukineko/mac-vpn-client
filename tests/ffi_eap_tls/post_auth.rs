@@ -91,7 +91,11 @@ fn child_rekey(s: &CompletedSaInit, ps: &Payloads, count: u32, client_old_spi: u
     assert_eq!(n.spi, client_old_spi.to_be_bytes(), "REKEY_SA carries the SPI of the SA being rekeyed");
     let sa = SecurityAssociation::parse(find(ps, PayloadType::SecurityAssociation).unwrap()).unwrap();
     let want = esp_offer_cbc(0);
-    assert_eq!(sa.proposals[0].transforms, want.proposals[0].transforms, "ESP proposal = AES-CBC-256 + HMAC-SHA2-256-128");
+    let mut want_t = want.proposals[0].transforms.clone();
+    want_t.push(ryke::Transform { transform_type: 4, transform_id: 14, key_length: None });
+    assert_eq!(sa.proposals[0].transforms, want_t, "ESP proposal = AES-CBC-256 + HMAC-SHA2-256-128 + PFS group MODP-2048");
+    let ke = KeyExchange::parse(find(ps, PayloadType::KeyExchange).expect("KEi (PFS)")).unwrap();
+    assert_eq!(ke.dh_group, 14);
     let client_new = u32::from_be_bytes(sa.proposals[0].spi[..4].try_into().unwrap());
     assert_ne!(client_new, client_old_spi);
     let ni = find(ps, PayloadType::Nonce).unwrap().to_vec();
@@ -103,10 +107,17 @@ fn child_rekey(s: &CompletedSaInit, ps: &Payloads, count: u32, client_old_spi: u
 
     let server_new = 0x0bad_0000 + count;
     let nr = vec![0x50 + count as u8; 32];
-    let child = ChildSa::derive_cbc_hmac(&s.keys.sk_d, &ni, &nr, Role::Responder, server_new, client_new);
+    // PFS: KEYMAT = prf+(SK_d, g^ir | Ni | Nr)
+    let private = [0x40 + count as u8; 32];
+    let shared = DhGroup::Modp2048.shared(&private, &ke.data).unwrap();
+    let seed_ni = [shared.as_slice(), ni.as_slice()].concat();
+    let child = ChildSa::derive_cbc_hmac(&s.keys.sk_d, &seed_ni, &nr, Role::Responder, server_new, client_new);
+    let mut offer = esp_offer_cbc(server_new);
+    offer.proposals[0].transforms.push(ryke::Transform { transform_type: 4, transform_id: 14, key_length: None });
     let out = vec![
-        (PayloadType::SecurityAssociation, esp_offer_cbc(server_new).to_bytes()),
+        (PayloadType::SecurityAssociation, offer.to_bytes()),
         (PayloadType::Nonce, nr),
+        (PayloadType::KeyExchange, KeyExchange { dh_group: 14, data: DhGroup::Modp2048.public(&private) }.to_bytes()),
         (PayloadType::TrafficSelectorInitiator, TrafficSelectors { selectors: tsi }.to_bytes()),
         (PayloadType::TrafficSelectorResponder, TrafficSelectors { selectors: tsr }.to_bytes()),
     ];
@@ -284,7 +295,8 @@ pub fn run(
             }
             ExchangeType::CreateChildSa => {
                 assert!(!under_old, "no rekey on a replaced IKE SA");
-                if find(&ps, PayloadType::KeyExchange).is_some() {
+                // Both carry a KE; only a CHILD SA rekey carries Traffic Selectors.
+                if find(&ps, PayloadType::TrafficSelectorInitiator).is_none() {
                     ike_count += 1;
                     let (out, new_sa) = ike_rekey(&s, &ps, ike_count);
                     sock.send_to(&reply(&s, ExchangeType::CreateChildSa, mid, &out), client).unwrap();

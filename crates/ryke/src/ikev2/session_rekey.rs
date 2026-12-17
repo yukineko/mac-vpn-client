@@ -23,7 +23,7 @@ use crate::ikev2::exchange::CompletedSaInit;
 use crate::ikev2::fragment::{Decrypted, Reassembler};
 use crate::ikev2::informational::build_informational;
 use crate::ikev2::initiator_rekey::{
-    child_rekey_request, finish_ike_rekey, ike_rekey_request, parse_child_rekey_response,
+    child_rekey_request, finish_ike_rekey, ike_rekey_request, parse_child_rekey_response, pfs_ni,
 };
 use crate::ikev2::message::{IkeHeader, PayloadType};
 use crate::ikev2::natt::{unwrap_ike_4500, wrap_ike_4500};
@@ -117,18 +117,20 @@ impl Session {
         let (old_local, new_local) = (self.local_spi, Self::fresh_spi(entropy, self.local_spi));
         let mut ni = vec![0u8; NONCE_LEN];
         entropy.fill(&mut ni);
+        let dh_private = entropy.next_array32();
         let mut iv = [0u8; 8];
         entropy.fill(&mut iv);
         let id = self.take_req_id();
         let (tsi, tsr) = (self.tunnel.child_tsi.clone(), self.tunnel.child_tsr.clone());
-        let req = child_rekey_request(&sa, id, old_local, new_local, &ni, &tsi, &tsr, &iv)?;
+        let req = child_rekey_request(&sa, id, old_local, new_local, &ni, &dh_private, &tsi, &tsr, &iv)?;
         let resp = self.exchange(&sa, &req, id, entropy)?;
-        let got = parse_child_rekey_response(resp.first, &resp.inner, &tsi, &tsr)?;
+        let got = parse_child_rekey_response(&sa, &dh_private, resp.first, &resp.inner, &tsi, &tsr)?;
+        let seed_ni = pfs_ni(&got.shared, &ni);
 
         let new_child = if sa.suite.integ_id.is_some() {
-            ChildSa::derive_cbc_hmac(&sa.keys.sk_d, &ni, &got.nr, Role::Initiator, new_local, got.peer_spi)
+            ChildSa::derive_cbc_hmac(&sa.keys.sk_d, &seed_ni, &got.nr, Role::Initiator, new_local, got.peer_spi)
         } else {
-            ChildSa::derive(&sa.keys.sk_d, &ni, &got.nr, Role::Initiator, new_local, got.peer_spi)
+            ChildSa::derive(&sa.keys.sk_d, &seed_ni, &got.nr, Role::Initiator, new_local, got.peer_spi)
         };
         // Switch outbound traffic now; keep accepting the old SA's inbound while we
         // delete it and for a moment afterwards.
