@@ -18,7 +18,7 @@ use crate::entropy::Entropy;
 use crate::error::IkeError;
 use crate::esp::ChildSa;
 use crate::ikev2::eap_tls_auth::EapTlsFailure;
-use crate::ikev2::eap_tls_client::{io_fail, CloseReason, Received, Session, NONCE_LEN};
+use crate::ikev2::eap_tls_client::{after, io_fail, CloseReason, Received, Session, NONCE_LEN};
 use crate::ikev2::exchange::CompletedSaInit;
 use crate::ikev2::fragment::{Decrypted, Reassembler};
 use crate::ikev2::informational::build_informational;
@@ -34,12 +34,46 @@ use crate::role::Role;
 /// after the server has acknowledged its DELETE (reordered or in-flight ESP).
 const RETIRED_CHILD_GRACE: Duration = Duration::from_secs(5);
 
+/// How many times a rekey request that got no response is sent again (after
+/// the first exchange) before the session is given up.
+pub(crate) const MAX_REKEY_RETRIES: u32 = 3;
+
 /// Why a rekey exchange did not complete.
 pub(crate) enum Abort {
     /// The server deleted the session while we were waiting.
     Closed(CloseReason),
-    /// The exchange failed (no response, rejected, bad response).
+    /// No (valid) response to any attempt: the request may yet get through.
+    NoResponse(String),
+    /// The exchange failed (rejected, bad response).
     Failed(String),
+}
+
+/// A rekey request that got no response. It is sent again later unchanged —
+/// same Message ID, same bytes (RFC 7296 §2.1): the server may have processed
+/// it and lost only its answer, in which case it answers the retransmission
+/// from its cache, so the secrets that go with the request are kept too.
+pub(crate) struct PendingRekey {
+    id: u32,
+    request: Vec<u8>,
+    ni: Vec<u8>,
+    dh_private: [u8; 32],
+    /// Exchanges sent so far.
+    sent: u32,
+    kind: PendingKind,
+}
+
+enum PendingKind {
+    Child { new_local: u32 },
+    Ike { new_spi_i: u64 },
+}
+
+impl Abort {
+    fn text(self) -> Option<String> {
+        match self {
+            Abort::Closed(_) => None,
+            Abort::NoResponse(why) | Abort::Failed(why) => Some(why),
+        }
+    }
 }
 
 impl From<EapTlsFailure> for Abort {
@@ -54,31 +88,75 @@ impl From<IkeError> for Abort {
     }
 }
 
-/// `now + d`, saturating far in the future instead of overflowing.
-fn after(d: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(d).unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
-}
-
 impl Session {
     /// Run the CHILD SA / IKE SA rekey whose time has come. `Some` means the
     /// session is over (the reason says why).
     pub(crate) fn run_due_rekeys(&mut self, entropy: &mut impl Entropy) -> Option<CloseReason> {
-        let into_reason = |a: Abort, what: &str| match a {
-            Abort::Closed(r) => r,
-            Abort::Failed(why) => CloseReason::RekeyFailed(format!("{what}: {why}")),
-        };
-        if Instant::now() >= self.child_rekey_at {
-            if let Err(a) = self.rekey_child(entropy) {
-                return Some(into_reason(a, "CHILD SA"));
+        // One request at a time (window size 1): while a request waits to be sent
+        // again, the other kind of rekey waits too.
+        if !self.pending_is(|k| matches!(k, PendingKind::Ike { .. })) && Instant::now() >= self.child_rekey_at {
+            let r = self.rekey_child(entropy);
+            if let Some(why) = self.settle(r, "CHILD SA", |s, at| s.child_rekey_at = at) {
+                return Some(why);
             }
         }
-        if Instant::now() >= self.ike_rekey_at {
-            if let Err(a) = self.rekey_ike(entropy) {
-                return Some(into_reason(a, "IKE SA"));
+        if !self.pending_is(|k| matches!(k, PendingKind::Child { .. })) && Instant::now() >= self.ike_rekey_at {
+            let r = self.rekey_ike(entropy);
+            if let Some(why) = self.settle(r, "IKE SA", |s, at| s.ike_rekey_at = at) {
+                return Some(why);
             }
         }
         None
+    }
+
+    fn pending_is(&self, f: impl Fn(&PendingKind) -> bool) -> bool {
+        self.pending_rekey.as_ref().is_some_and(|p| f(&p.kind))
+    }
+
+    /// After a rekey attempt: on no response, schedule the unchanged request to
+    /// be sent again (up to [`MAX_REKEY_RETRIES`] times); otherwise the session
+    /// is over if the attempt failed.
+    fn settle(
+        &mut self,
+        r: Result<(), Abort>,
+        what: &str,
+        reschedule: impl FnOnce(&mut Self, Instant),
+    ) -> Option<CloseReason> {
+        match r {
+            Ok(()) => None,
+            Err(Abort::NoResponse(why)) => match &self.pending_rekey {
+                Some(p) if p.sent <= MAX_REKEY_RETRIES => {
+                    // Wait as long as one exchange takes before trying again.
+                    let wait = self.timeout * self.attempts.max(1);
+                    reschedule(self, after(wait));
+                    None
+                }
+                _ => {
+                    let sent = self.pending_rekey.take().map_or(1, |p| p.sent);
+                    Some(CloseReason::RekeyFailed(format!("{what}: {why} (request sent {sent} times)")))
+                }
+            },
+            Err(Abort::Closed(r)) => {
+                self.pending_rekey = None;
+                Some(r)
+            }
+            Err(a) => {
+                self.pending_rekey = None;
+                Some(CloseReason::RekeyFailed(format!("{what}: {}", a.text().unwrap_or_default())))
+            }
+        }
+    }
+
+    /// Send the CREATE_CHILD_SA request kept in `pending_rekey` (one exchange).
+    /// No response leaves it pending; anything else takes it out.
+    fn send_pending(&mut self, entropy: &mut impl Entropy) -> Result<Decrypted, Abort> {
+        let sa = self.sa.clone();
+        let (id, request) = {
+            let p = self.pending_rekey.as_mut().expect("a pending rekey request");
+            p.sent += 1;
+            (p.id, p.request.clone())
+        };
+        self.exchange(&sa, &request, id, entropy)
     }
 
     /// Set the socket's read timeout to the caller's, shortened so that a wait
@@ -114,16 +192,25 @@ impl Session {
             return Err(Abort::Failed("IKE_AUTH agreed no traffic selectors to rekey with".into()));
         }
         let sa = self.sa.clone();
-        let (old_local, new_local) = (self.local_spi, Self::fresh_spi(entropy, self.local_spi));
-        let mut ni = vec![0u8; NONCE_LEN];
-        entropy.fill(&mut ni);
-        let dh_private = entropy.next_array32();
-        let mut iv = [0u8; 8];
-        entropy.fill(&mut iv);
-        let id = self.take_req_id();
+        let old_local = self.local_spi;
         let (tsi, tsr) = (self.tunnel.child_tsi.clone(), self.tunnel.child_tsr.clone());
-        let req = child_rekey_request(&sa, id, old_local, new_local, &ni, &dh_private, &tsi, &tsr, &iv)?;
-        let resp = self.exchange(&sa, &req, id, entropy)?;
+        let mut iv = [0u8; 8];
+        if self.pending_rekey.is_none() {
+            let new_local = Self::fresh_spi(entropy, self.local_spi);
+            let mut ni = vec![0u8; NONCE_LEN];
+            entropy.fill(&mut ni);
+            let dh_private = entropy.next_array32();
+            entropy.fill(&mut iv);
+            let id = self.take_req_id();
+            let request = child_rekey_request(&sa, id, old_local, new_local, &ni, &dh_private, &tsi, &tsr, &iv)?;
+            self.pending_rekey =
+                Some(PendingRekey { id, request, ni, dh_private, sent: 0, kind: PendingKind::Child { new_local } });
+        }
+        let resp = self.send_pending(entropy)?;
+        let Some(PendingRekey { ni, dh_private, kind: PendingKind::Child { new_local }, .. }) = self.pending_rekey.take()
+        else {
+            return Err(Abort::Failed("pending rekey is not a CHILD SA rekey".into()));
+        };
         let got = parse_child_rekey_response(&sa, &dh_private, resp.first, &resp.inner, &tsi, &tsr)?;
         let seed_ni = pfs_ni(&got.shared, &ni);
 
@@ -147,7 +234,7 @@ impl Session {
             Ok(_) => {}
             Err(Abort::Closed(r)) => return Err(Abort::Closed(r)),
             // The new SA is up; an old one the server never deleted just expires.
-            Err(Abort::Failed(_)) => {}
+            Err(Abort::Failed(_) | Abort::NoResponse(_)) => {}
         }
         if let Some(r) = self.retired.iter_mut().find(|(c, _)| c.inbound.spi() == old_local) {
             r.1 = after(RETIRED_CHILD_GRACE);
@@ -158,18 +245,26 @@ impl Session {
     /// Rekey the IKE SA and delete the old one.
     pub(crate) fn rekey_ike(&mut self, entropy: &mut impl Entropy) -> Result<(), Abort> {
         let old = self.sa.clone();
-        let mut new_spi_i = entropy.next_u64();
-        if new_spi_i == 0 {
-            new_spi_i = 1;
-        }
-        let dh_private = entropy.next_array32();
-        let mut ni = vec![0u8; NONCE_LEN];
-        entropy.fill(&mut ni);
         let mut iv = [0u8; 8];
-        entropy.fill(&mut iv);
-        let id = self.take_req_id();
-        let req = ike_rekey_request(&old, id, new_spi_i, &dh_private, &ni, &iv)?;
-        let resp = self.exchange(&old, &req, id, entropy)?;
+        if self.pending_rekey.is_none() {
+            let mut new_spi_i = entropy.next_u64();
+            if new_spi_i == 0 {
+                new_spi_i = 1;
+            }
+            let dh_private = entropy.next_array32();
+            let mut ni = vec![0u8; NONCE_LEN];
+            entropy.fill(&mut ni);
+            entropy.fill(&mut iv);
+            let id = self.take_req_id();
+            let request = ike_rekey_request(&old, id, new_spi_i, &dh_private, &ni, &iv)?;
+            self.pending_rekey =
+                Some(PendingRekey { id, request, ni, dh_private, sent: 0, kind: PendingKind::Ike { new_spi_i } });
+        }
+        let resp = self.send_pending(entropy)?;
+        let Some(PendingRekey { ni, dh_private, kind: PendingKind::Ike { new_spi_i }, .. }) = self.pending_rekey.take()
+        else {
+            return Err(Abort::Failed("pending rekey is not an IKE SA rekey".into()));
+        };
         let new_sa = finish_ike_rekey(&old, new_spi_i, &dh_private, &ni, resp.first, &resp.inner)?;
 
         // The new IKE SA takes over (its Message IDs start at 0; the CHILD SAs are
@@ -183,7 +278,7 @@ impl Session {
         entropy.fill(&mut iv);
         let del = build_informational(&old, old_next_id, false, &[(PayloadType::Delete, Delete::ike_sa().to_bytes())], &iv)?;
         match self.exchange(&old, &del, old_next_id, entropy) {
-            Ok(_) | Err(Abort::Failed(_)) => Ok(()), // the new IKE SA is up either way
+            Ok(_) | Err(Abort::Failed(_) | Abort::NoResponse(_)) => Ok(()), // the new IKE SA is up either way
             Err(Abort::Closed(r)) => Err(Abort::Closed(r)),
         }
     }
@@ -258,7 +353,7 @@ impl Session {
                 }
             }
         }
-        Err(Abort::Failed(match last_err {
+        Err(Abort::NoResponse(match last_err {
             Some(e) => format!("no valid response after {attempts} attempts (last error: {e})"),
             None => format!("no response after {attempts} attempts of {}s", self.timeout.as_secs_f32()),
         }))

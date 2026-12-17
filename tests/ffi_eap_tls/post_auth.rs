@@ -18,12 +18,17 @@ pub enum Script {
     DeleteIkeAfterFirstPing,
     /// After the first echo, delete the CHILD SA.
     DeleteChildAfterFirstPing,
+    /// Ignore the first N `CREATE_CHILD_SA` requests (lost on the way), then
+    /// answer normally.
+    DropCreateChildSa(u32),
 }
 
 /// What the responder observed, for the test to assert on.
 #[derive(Default, Debug, Clone)]
 pub struct ServerLog {
     pub child_rekeys: u32,
+    /// `CREATE_CHILD_SA` datagrams ignored by [`Script::DropCreateChildSa`].
+    pub dropped_create_child: u32,
     pub ike_rekeys: u32,
     /// ESP SPIs the client asked to delete, in order.
     pub child_delete_spis: Vec<u32>,
@@ -249,6 +254,15 @@ pub fn run(
 
         let s = if under_old { old_sa.clone().unwrap() } else { sa.clone() };
         let h = IkeHeader::parse(&d).unwrap();
+        if let Script::DropCreateChildSa(n) = script {
+            if h.exchange_type == ExchangeType::CreateChildSa && !h.flags.response {
+                let mut l = log.lock().unwrap();
+                if l.dropped_create_child < n {
+                    l.dropped_create_child += 1;
+                    continue;
+                }
+            }
+        }
         if h.flags.response {
             // The client's answer to a request of ours (DPD under the current SA).
             assert!(!under_old);
