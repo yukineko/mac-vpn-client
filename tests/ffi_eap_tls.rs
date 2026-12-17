@@ -648,6 +648,41 @@ fn rejected_rekey_is_reported_as_closed_with_a_reason() {
     unsafe { ryke_vpn_free(s) };
 }
 
+/// 前提: サーバーが最初の CREATE_CHILD_SA を 1 回の交換分 (timeout 2 秒 × 2 回) まるごと取りこぼす
+/// 期待: 鍵更新は切断にならず、少し後に同じ Message ID の要求を送り直して成功する (サーバーは Message ID
+///       の連続性を検査している)。その後も新しい SA で通信できる
+#[test]
+fn child_rekey_with_no_response_is_retried_with_the_same_request() {
+    let (addr, _server, log) = spawn_server_script(UPN, None, Script::DropCreateChildSa(2));
+    let (s, _owned) = connect_with(addr, (1, 0));
+    ping(s); // over the SA from IKE_AUTH
+    let (_, err) = pump(s, 12.0);
+    assert_eq!(err, None, "rekey must not close the session: {}", last_error());
+    // The tunnel still works, over the new SA.
+    ping(s);
+    let l = log.lock().unwrap().clone();
+    assert_eq!(l.dropped_create_child, 2, "{l:?}");
+    assert!(l.child_rekeys >= 1, "{l:?}");
+    // The last ping went over a rekeyed SA, not the one from IKE_AUTH.
+    assert_ne!(l.esp_spis.first(), l.esp_spis.last(), "{l:?}");
+    unsafe { ryke_vpn_free(s) };
+}
+
+/// 前提: サーバーが CREATE_CHILD_SA に一切答えない
+/// 期待: 決まった回数だけ送り直したあと、RYKE_ERR_CLOSED と「rekey failed」「no response」で終わる
+#[test]
+fn child_rekey_that_never_gets_a_response_closes_after_the_retries() {
+    let (addr, _server, log) = spawn_server_script(UPN, None, Script::DropCreateChildSa(u32::MAX));
+    let (s, _owned) = connect_with(addr, (1, 0));
+    let (_, err) = pump(s, 40.0);
+    assert_eq!(err, Some(RYKE_ERR_CLOSED));
+    let e = last_error();
+    assert!(e.contains("rekey failed") && e.contains("no response"), "{e}");
+    // 1 + 3 retries, each one exchange of 2 attempts.
+    assert_eq!(log.lock().unwrap().dropped_create_child, 8);
+    unsafe { ryke_vpn_free(s) };
+}
+
 /// 期待: サーバーが IKE SA を DELETE したら、recv が RYKE_ERR_CLOSED を返し、理由に「IKE SA」と経過時間が出る
 #[test]
 fn server_deleting_the_ike_sa_is_reported_with_its_reason() {

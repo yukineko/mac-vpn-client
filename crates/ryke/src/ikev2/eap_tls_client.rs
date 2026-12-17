@@ -42,6 +42,25 @@ pub const DEFAULT_REKEY_CHILD_AFTER: Duration = Duration::from_secs(50 * 60);
 /// rekeying. 7 h 30 min leaves 30 minutes of margin.
 pub const DEFAULT_REKEY_IKE_AFTER: Duration = Duration::from_secs(7 * 3600 + 30 * 60);
 
+/// A rekey interval as used: zero means the default (as in the C ABI, where 0
+/// selects it), since a zero interval would rekey on every `recv`.
+pub(crate) fn rekey_interval(d: Duration, default: Duration) -> Duration {
+    if d.is_zero() {
+        default
+    } else {
+        d
+    }
+}
+
+/// `now + d`, saturating far in the future instead of overflowing (a huge
+/// interval effectively disables that rekey).
+pub(crate) fn after(d: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(d)
+        .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 3600)))
+        .unwrap_or(now)
+}
+
 /// Connection options.
 pub struct ConnectOptions {
     /// The server's IKE address (port 500).
@@ -58,6 +77,7 @@ pub struct ConnectOptions {
     /// How long after the connection (and after each rekey) the client rekeys
     /// the CHILD SA / the IKE SA by itself, inside [`Session::recv`].
     /// See [`DEFAULT_REKEY_CHILD_AFTER`] / [`DEFAULT_REKEY_IKE_AFTER`].
+    /// `Duration::ZERO` selects the default; a very large value never rekeys.
     pub rekey_child_after: Duration,
     pub rekey_ike_after: Duration,
 }
@@ -143,6 +163,9 @@ pub struct Session {
     /// CHILD SAs replaced by a rekey whose inbound side still accepts packets
     /// until the given time (the peer may still have some in flight).
     pub(crate) retired: Vec<(ChildSa, Instant)>,
+    /// A rekey request that got no response, kept to be sent again unchanged
+    /// (same Message ID and bytes) — see [`crate::ikev2::session_rekey`].
+    pub(crate) pending_rekey: Option<crate::ikev2::session_rekey::PendingRekey>,
     /// The caller's receive timeout (None: block).
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) connected_at: Instant,
@@ -304,12 +327,13 @@ pub fn connect(
         last_keepalive: Instant::now(),
         timeout: opts.timeout,
         attempts: opts.attempts,
-        rekey_child_after: opts.rekey_child_after,
-        rekey_ike_after: opts.rekey_ike_after,
-        child_rekey_at: Instant::now() + opts.rekey_child_after,
-        ike_rekey_at: Instant::now() + opts.rekey_ike_after,
+        rekey_child_after: rekey_interval(opts.rekey_child_after, DEFAULT_REKEY_CHILD_AFTER),
+        rekey_ike_after: rekey_interval(opts.rekey_ike_after, DEFAULT_REKEY_IKE_AFTER),
+        child_rekey_at: after(rekey_interval(opts.rekey_child_after, DEFAULT_REKEY_CHILD_AFTER)),
+        ike_rekey_at: after(rekey_interval(opts.rekey_ike_after, DEFAULT_REKEY_IKE_AFTER)),
         pending: VecDeque::new(),
         retired: Vec::new(),
+        pending_rekey: None,
         read_timeout: None,
         connected_at: Instant::now(),
         last_inbound: Instant::now(),
@@ -515,5 +539,28 @@ impl Session {
         let wire = if self.natt { wrap_ike_4500(&msg) } else { msg };
         self.socket.send_to(&wire, self.peer).map_err(io_fail)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 期待: 鍵更新間隔 0 は既定値になる (0 のままだと recv のたびに鍵更新が走る)。0 以外はそのまま
+    #[test]
+    fn zero_rekey_interval_means_the_default() {
+        assert_eq!(rekey_interval(Duration::ZERO, DEFAULT_REKEY_CHILD_AFTER), DEFAULT_REKEY_CHILD_AFTER);
+        assert_eq!(rekey_interval(Duration::ZERO, DEFAULT_REKEY_IKE_AFTER), DEFAULT_REKEY_IKE_AFTER);
+        let d = Duration::from_secs(20);
+        assert_eq!(rekey_interval(d, DEFAULT_REKEY_CHILD_AFTER), d);
+    }
+
+    /// 期待: 極端に大きい間隔でも panic せず、ずっと先 (= 実質鍵更新しない) の時刻になる
+    #[test]
+    fn huge_rekey_interval_does_not_overflow() {
+        let far = after(Duration::MAX);
+        assert!(far > Instant::now() + Duration::from_secs(365 * 24 * 3600));
+        let soon = after(Duration::from_secs(5));
+        assert!(soon <= Instant::now() + Duration::from_secs(5));
     }
 }
