@@ -8,8 +8,10 @@ ryke(`crates/ryke`)に追加した、strongSwan サーバーへの IKEv2 / EAP-T
 |---|---|
 | 実装 | 済み(main) |
 | ユニットテスト | 通過(EAP-TLS は rustls サーバー相手に TLS 1.2 / 1.3 とも MSK 一致を確認) |
+| C ABI 結合テスト | 通過(`tests/ffi_eap_tls.rs`: 自前の応答側相手に接続 → ESP 越し ping → 切断。PKCS#8 鍵と署名コールバックの両方) |
 | 実 strongSwan との接続 | **未確認**。利用側で初回接続して確認すること |
-| C ABI(`ryke_vpn.h`) | **EAP-TLS は未公開**。現在の `ryke_vpn_connect` は証明書直接認証のみ。EAP-TLS は Rust API から使う |
+| C ABI(`ryke_vpn.h`) | `ryke_vpn_connect_eap_tls` / `ryke_vpn_disconnect` / `ryke_vpn_last_error` |
+| Swift | `swift/RykeVPN.swift`(`RykeEapTlsSession`)。Mac 上で `tests/swift_eap_tls.rs` が型チェックする(この環境では未実行) |
 
 ## 接続に必要なもの
 
@@ -56,6 +58,10 @@ conn <name>
 
 ## Rust API
 
+Rust のアプリ(objc2 などで Apple のフレームワークを呼ぶものを含む)は、静的ライブラリではなく
+`crates/ryke` を crate として直接依存に加える(静的ライブラリを Rust バイナリにリンクすると std が重複する)。
+Secure Enclave 鍵は `ExternalSigner` を実装して `client_config_with_signer` に渡す。
+
 ```rust
 use ryke::ikev2::eap_tls::client_config;
 use ryke::ikev2::eap_tls_client::connect;
@@ -84,6 +90,39 @@ let mut session = connect(&mut OsEntropy::new()?, &opts, cfg)?;
 
 失敗時の `EapTlsFailure` は理由を文字列で持つ(例: `server returned NO_PROPOSAL_CHOSEN (14)`、`server sent EAP-Failure ...`)。
 
+## C ABI
+
+```c
+RykeEapTlsParams p = {0};
+p.server = "vpn.example.com:500";
+p.server_name = "vpn.example.com";
+p.eap_identity = "alice@example.com";
+p.ca_der = ca; p.ca_len = ca_len;                       /* DER、連結可 */
+p.client_chain_der = cert; p.client_chain_len = cert_len;
+p.client_key_der = pkcs8; p.client_key_len = pkcs8_len; /* または sign / sign_ctx */
+p.now_unix = time(NULL);
+RykeSession *s; RykeTunnelInfo info;
+if (ryke_vpn_connect_eap_tls(&p, &s, &info) != RYKE_OK) {
+    char msg[256]; ryke_vpn_last_error(msg, sizeof msg);   /* 失敗理由 */
+}
+/* ryke_vpn_send / ryke_vpn_recv(待機中に DPD 応答と keepalive も行う) */
+ryke_vpn_disconnect(s);
+```
+
+## Swift
+
+`include/` を import パスに加えて `import CRykeVPN`(または bridging header で `ryke_vpn.h`)。
+
+```swift
+let s = try RykeEapTlsSession.connect(
+    server: "vpn.example.com:500", serverName: "vpn.example.com", eapIdentity: "alice@example.com",
+    caDER: ca, clientChainDER: cert, key: .secKey(secureEnclaveKey))   // .pkcs8(Data) も可
+// s.tunnel.ipv4 / dns / routes
+try s.send(packet)
+let reply = try s.receive(timeoutMs: 1000)   // nil = タイムアウト
+s.disconnect()
+```
+
 ## 動作確認用 CLI
 
 ```
@@ -111,7 +150,6 @@ Linux 上で作った macOS 版は strip しておらず、Mac 上でのリン�
 
 ## 未対応・制限
 
-- C ABI からの EAP-TLS 接続(Swift アプリから使うには追加が必要)
 - IKE メッセージの分割(RFC 7383)。クライアントは分割非対応を通知するので、サーバーは分割せずに送ってくる
 - CREATE_CHILD_SA による rekey の CBC 対応(サーバーが `rekey=no` なら影響なし)
 - サーバー証明書の失効確認(CRL / OCSP)はクライアント側では行わない
