@@ -1,6 +1,7 @@
 # mac-vpn
 
 macOS 向け IKEv2 VPN クライアント(社内配布)。設計方針は [docs/DESIGN.md](docs/DESIGN.md)。
+EAP-TLS 接続の使い方と必要なものは [docs/EAP-TLS.md](docs/EAP-TLS.md)。
 
 ## ライブラリのビルド
 
