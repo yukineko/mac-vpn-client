@@ -38,6 +38,9 @@ pub const RYKE_EAP_TLS13: u32 = 1;
 /// `RykeEapTlsParams::flags`: do not force UDP encapsulation (NAT-T) when no NAT
 /// is detected. ESP then shares the IKE socket on port 500 (test setups only).
 pub const RYKE_EAP_NO_FORCE_NATT: u32 = 2;
+/// `RykeEapTlsParams::flags`: offer MOBIKE (RFC 4555), so that
+/// [`ryke_vpn_update_address`] can keep the session after a local address change.
+pub const RYKE_EAP_MOBIKE: u32 = 4;
 
 pub const RYKE_MAX_DNS: usize = 4;
 pub const RYKE_MAX_ROUTES: usize = 16;
@@ -445,7 +448,8 @@ unsafe fn connect_eap_tls_inner(
         Ok(e) => e,
         Err(e) => return fail(RYKE_ERR_IKE, &format!("entropy: {e}")),
     };
-    match ryke::ikev2::eap_tls_client::connect(&mut entropy, &opts, cfg) {
+    let features = ryke::ConnectFeatures::default().mobike(p.flags & RYKE_EAP_MOBIKE != 0);
+    match ryke::ikev2::eap_tls_client::connect_with_features(&mut entropy, &opts, cfg, &features) {
         Ok(s) => {
             fill_info(&s.tunnel, &mut *out_info);
             let sess = Box::new(Session { link: Link::Eap { s, entropy }, pending: None });
@@ -570,6 +574,28 @@ fn eap_recv(s: &mut ryke::EapTlsSession, entropy: &mut OsEntropy, timeout_ms: u3
             Err(e) => return Err(fail(RYKE_ERR_IKE, &e.0)),
         }
     }
+}
+
+/// After the local address changed (EAP-TLS session connected with
+/// `RYKE_EAP_MOBIKE` and accepted by the server): move to a new socket and send
+/// `UPDATE_SA_ADDRESSES` (RFC 4555). Not usable otherwise (`RYKE_ERR_IKE`). On
+/// failure the session should be treated as lost.
+#[no_mangle]
+pub unsafe extern "C" fn ryke_vpn_update_address(s: *mut RykeSession) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return RYKE_ERR_ARG;
+        }
+        let sess = &mut *(s as *mut Session);
+        match &mut sess.link {
+            Link::Eap { s, entropy } => match s.update_address(entropy) {
+                Ok(()) => RYKE_OK,
+                Err(e) => fail(RYKE_ERR_IKE, &e.0),
+            },
+            Link::Cert(_) => fail(RYKE_ERR_ARG, "MOBIKE is only available on EAP-TLS sessions"),
+        }
+    }))
+    .unwrap_or(RYKE_ERR_PANIC)
 }
 
 /// End a session: for an EAP-TLS session, send the IKE SA delete to the server

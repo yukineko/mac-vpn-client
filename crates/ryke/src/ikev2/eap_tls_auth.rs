@@ -153,13 +153,37 @@ pub struct EapTlsInitiator {
     idr: Option<Vec<u8>>,
     tls: EapTlsPeer,
     msk: Option<[u8; 64]>,
+    /// Offer MOBIKE (RFC 4555) in the first `IKE_AUTH` request.
+    offer_mobike: bool,
+    /// The server answered with N(MOBIKE_SUPPORTED).
+    peer_mobike: bool,
 }
 
 impl EapTlsInitiator {
     pub fn new(sa: CompletedSaInit, cfg: EapTlsConfig, child_spi: u32) -> Result<Self, EapTlsFailure> {
         let tls = EapTlsPeer::new(cfg.tls.clone(), &cfg.server_name)?;
         let idi = cfg.id.to_bytes();
-        Ok(EapTlsInitiator { sa, cfg, child_spi, idi, idr: None, tls, msk: None })
+        Ok(EapTlsInitiator {
+            sa,
+            cfg,
+            child_spi,
+            idi,
+            idr: None,
+            tls,
+            msk: None,
+            offer_mobike: false,
+            peer_mobike: false,
+        })
+    }
+
+    /// Offer MOBIKE: [`Self::start`] then carries N(MOBIKE_SUPPORTED).
+    pub fn offer_mobike(&mut self) {
+        self.offer_mobike = true;
+    }
+
+    /// Whether the server answered our MOBIKE offer with N(MOBIKE_SUPPORTED).
+    pub fn peer_supports_mobike(&self) -> bool {
+        self.offer_mobike && self.peer_mobike
     }
 
     pub fn sa(&self) -> &CompletedSaInit {
@@ -201,7 +225,7 @@ impl EapTlsInitiator {
             ],
         };
         let hashes = self.cfg.cas.iter().filter_map(|ca| crate::ikev2::sign::ca_key_hash(ca).ok()).collect();
-        let inner: Payloads = vec![
+        let mut inner: Payloads = vec![
             (PayloadType::IdInitiator, self.idi.clone()),
             (PayloadType::CertRequest, CertRequest::x509(hashes).to_bytes()),
             (PayloadType::Configuration, cp.to_bytes()),
@@ -209,6 +233,9 @@ impl EapTlsInitiator {
             (PayloadType::TrafficSelectorInitiator, full_tunnel_ts()),
             (PayloadType::TrafficSelectorResponder, full_tunnel_ts()),
         ];
+        if self.offer_mobike {
+            inner.push((PayloadType::Notify, crate::ikev2::mobike::mobike_supported().to_bytes()));
+        }
         self.seal(1, &inner, entropy)
     }
 
@@ -265,6 +292,9 @@ impl EapTlsInitiator {
                 if let Ok(n) = Notify::parse(d) {
                     if n.notify_type < 16384 {
                         return fail(format!("server returned {} ({})", notify_name(n.notify_type), n.notify_type));
+                    }
+                    if n.notify_type == crate::ikev2::payload::notify_type::MOBIKE_SUPPORTED {
+                        self.peer_mobike = true;
                     }
                 }
             }

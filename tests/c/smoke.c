@@ -38,11 +38,13 @@ int main(void) {
           p_connect && p_send && p_recv && p_free && p_rot && p_csr);
     int32_t (*p_eap)(const RykeEapTlsParams *, RykeSession **, RykeTunnelInfo *) = ryke_vpn_connect_eap_tls;
     int32_t (*p_disc)(RykeSession *) = ryke_vpn_disconnect;
+    int32_t (*p_upd)(RykeSession *) = ryke_vpn_update_address;
     size_t (*p_err)(char *, size_t) = ryke_vpn_last_error;
-    CHECK("eap_fn_pointers_nonnull", p_eap && p_disc && p_err);
+    CHECK("eap_fn_pointers_nonnull", p_eap && p_disc && p_err && p_upd);
     printf("const.RYKE_ERR_CLOSED=%d\n", RYKE_ERR_CLOSED);
     printf("const.RYKE_EAP_TLS13=%u\n", RYKE_EAP_TLS13);
     printf("const.RYKE_EAP_NO_FORCE_NATT=%u\n", RYKE_EAP_NO_FORCE_NATT);
+    printf("const.RYKE_EAP_MOBIKE=%u\n", RYKE_EAP_MOBIKE);
     SZ(RykeEapTlsParams);
     OFF(RykeEapTlsParams, server);
     OFF(RykeEapTlsParams, server_name);

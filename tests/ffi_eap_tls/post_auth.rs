@@ -6,7 +6,7 @@ use super::*;
 
 use ryke::crypto::derive_rekey_session_keys;
 use ryke::ikev2::negotiate;
-use ryke::{Delete, DhGroup, KeyExchange, Notify};
+use ryke::{notify_type, Delete, DhGroup, KeyExchange, Notify};
 
 /// What the responder does besides answering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +27,12 @@ pub enum Script {
 #[derive(Default, Debug, Clone)]
 pub struct ServerLog {
     pub child_rekeys: u32,
+    /// The client's first IKE_AUTH request carried N(MOBIKE_SUPPORTED).
+    pub client_offered_mobike: bool,
+    /// UPDATE_SA_ADDRESSES requests answered, with the source each came from.
+    pub mobike_updates: Vec<SocketAddr>,
+    /// The client's address during IKE_AUTH.
+    pub first_client: Option<SocketAddr>,
     /// `CREATE_CHILD_SA` datagrams ignored by [`Script::DropCreateChildSa`].
     pub dropped_create_child: u32,
     pub ike_rekeys: u32,
@@ -81,6 +87,15 @@ fn request(sa: &CompletedSaInit, mid: u32, inner: &Payloads) -> Vec<u8> {
         length: 0,
     };
     build_encrypted(header, first_payload_type(inner), &encode_payload_chain(inner), sa.our_sk(), &[5u8; 8]).unwrap()
+}
+
+/// The data of the first notify of type `t`, if any.
+pub fn notify_data(ps: &Payloads, t: u16) -> Option<Vec<u8>> {
+    ps.iter()
+        .filter(|(pt, _)| *pt == PayloadType::Notify)
+        .filter_map(|(_, d)| Notify::parse(d).ok())
+        .find(|n| n.notify_type == t)
+        .map(|n| n.data)
 }
 
 fn error_notify(t: u16) -> Payloads {
@@ -189,7 +204,7 @@ fn echo_reply(mut ip: Vec<u8>) -> Vec<u8> {
 /// (returns true) or goes quiet / the script ends it (false).
 pub fn run(
     sock: &UdpSocket,
-    client: SocketAddr,
+    mut client: SocketAddr,
     first_sa: CompletedSaInit,
     our_spi: u32,
     peer_spi: u32,
@@ -199,6 +214,7 @@ pub fn run(
     let mut buf = vec![0u8; 65535];
     sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     log.lock().unwrap().client_spis.push(peer_spi);
+    log.lock().unwrap().first_client = Some(client);
     let mut sa = first_sa;
     let mut old_sa: Option<CompletedSaInit> = None;
     let mut child = ChildSa::derive_cbc_hmac(&sa.keys.sk_d, &sa.ni, &sa.nr, Role::Responder, our_spi, peer_spi);
@@ -213,7 +229,7 @@ pub fn run(
     let mut pings = 0u32;
 
     loop {
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { return false };
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { return false };
         let d = buf[..n].to_vec();
         let spi8 = u64::from_be_bytes(d[..8].try_into().unwrap());
         let under_old = old_sa.as_ref().is_some_and(|o| spi8 == o.spi_i);
@@ -281,6 +297,18 @@ pub fn run(
 
         match h.exchange_type {
             ExchangeType::Informational => {
+                if notify_data(&ps, notify_type::UPDATE_SA_ADDRESSES).is_some() {
+                    // MOBIKE (RFC 4555 §3.5): the client moved; answer at the new
+                    // address, echoing COOKIE2, and send there from now on.
+                    assert!(notify_data(&ps, notify_type::NAT_DETECTION_SOURCE_IP).is_some(), "NAT_DETECTION_SOURCE_IP");
+                    assert!(notify_data(&ps, notify_type::NAT_DETECTION_DESTINATION_IP).is_some(), "NAT_DETECTION_DESTINATION_IP");
+                    let cookie2 = notify_data(&ps, notify_type::COOKIE2).expect("COOKIE2");
+                    client = from;
+                    log.lock().unwrap().mobike_updates.push(from);
+                    let echo = vec![(PayloadType::Notify, Notify::status(notify_type::COOKIE2, cookie2).to_bytes())];
+                    sock.send_to(&reply(&s, ExchangeType::Informational, mid, &echo), client).unwrap();
+                    continue;
+                }
                 let Some(del) = find(&ps, PayloadType::Delete) else {
                     sock.send_to(&reply(&s, ExchangeType::Informational, mid, &vec![]), client).unwrap();
                     continue;

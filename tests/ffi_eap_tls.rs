@@ -215,6 +215,8 @@ fn serve(sock: UdpSocket, expected_upn: &'static str, frag: Option<Frag>, script
         }
         let out: Payloads = if let Some(i) = find(&ps, PayloadType::IdInitiator) {
             idi = i.to_vec();
+            log.lock().unwrap().client_offered_mobike =
+                post_auth::notify_data(&ps, ryke::notify_type::MOBIKE_SUPPORTED).is_some();
             let sai2 = SecurityAssociation::parse(find(&ps, PayloadType::SecurityAssociation).unwrap()).unwrap();
             peer_spi = u32::from_be_bytes(sai2.proposals[0].spi[..4].try_into().unwrap());
             assert!(find(&ps, PayloadType::Configuration).is_some(), "client must request a virtual IP");
@@ -295,13 +297,16 @@ fn serve(sock: UdpSocket, expected_upn: &'static str, frag: Option<Frag>, script
                 method: 2,
                 data: psk_auth(&msk, &responder_signed_octets(&sa.resp_message, &sa.ni, &sa.keys.sk_pr, &idr)),
             };
-            let out = vec![
+            let mut out = vec![
                 (PayloadType::Authentication, auth.to_bytes()),
                 (PayloadType::Configuration, Configuration::reply_ipv4(VIP, None, Some(DNS)).to_bytes()),
                 (PayloadType::SecurityAssociation, esp_offer_cbc(our_spi).to_bytes()),
                 (PayloadType::TrafficSelectorInitiator, TrafficSelectors { selectors: vec![TrafficSelector::ipv4_host(VIP)] }.to_bytes()),
                 (PayloadType::TrafficSelectorResponder, TrafficSelectors { selectors: vec![TrafficSelector::ipv4_any()] }.to_bytes()),
             ];
+            if log.lock().unwrap().client_offered_mobike {
+                out.push((PayloadType::Notify, ryke::Notify::status(ryke::notify_type::MOBIKE_SUPPORTED, vec![]).to_bytes()));
+            }
             send_reply(&sock, client, &sa, mid, &out, frag, &mut sent);
             break;
         } else {
@@ -680,6 +685,52 @@ fn child_rekey_that_never_gets_a_response_closes_after_the_retries() {
     assert!(e.contains("rekey failed") && e.contains("no response"), "{e}");
     // 1 + 3 retries, each one exchange of 2 attempts.
     assert_eq!(log.lock().unwrap().dropped_create_child, 8);
+    unsafe { ryke_vpn_free(s) };
+}
+
+fn connect_flags(addr: String, flags: u32) -> (*mut RykeSession, Owned) {
+    let key = PrivatePkcs8KeyDer::from_pem_file(fixture_path("client.pk8.pem")).unwrap();
+    let mut owned = params(addr, UPN, Some(key.secret_pkcs8_der().to_vec()), fixture("client.der"), ptr::null_mut());
+    owned.params.flags |= flags;
+    let mut s: *mut RykeSession = ptr::null_mut();
+    let mut info = RykeTunnelInfo::default();
+    let rc = unsafe { ryke_vpn_connect_eap_tls(&owned.params, &mut s, &mut info) };
+    assert_eq!(rc, RYKE_OK, "connect: {}", last_error());
+    (s, owned)
+}
+
+/// 前提: RYKE_EAP_MOBIKE で接続し、サーバーが MOBIKE_SUPPORTED で応じる
+/// 期待: ryke_vpn_update_address で新しいソケット (別の送信元ポート) に移り、UPDATE_SA_ADDRESSES
+///       (NAT 検出・COOKIE2 付き) がサーバーに届いて COOKIE2 が返る。その後も同じ SA のまま通信できる
+#[test]
+fn mobike_update_address_moves_the_session_to_a_new_socket() {
+    let (addr, server, log) = spawn_server_script(UPN, None, Script::Normal);
+    let (s, _owned) = connect_flags(addr, RYKE_EAP_MOBIKE);
+    assert!(ping(s).is_empty());
+    assert_eq!(unsafe { ryke_vpn_update_address(s) }, RYKE_OK, "{}", last_error());
+    assert!(ping(s).is_empty(), "tunnel works after the move");
+    assert_eq!(unsafe { ryke_vpn_disconnect(s) }, RYKE_OK);
+    assert!(server.join().unwrap(), "server saw the IKE SA delete from the new address");
+    let l = log.lock().unwrap().clone();
+    assert!(l.client_offered_mobike, "{l:?}");
+    assert_eq!(l.mobike_updates.len(), 1, "{l:?}");
+    // Same CHILD SA (no rekey), the update came from a new source port.
+    assert_eq!(l.child_rekeys, 0, "{l:?}");
+    assert_ne!(Some(l.mobike_updates[0]), l.first_client, "{l:?}");
+}
+
+/// 前提: RYKE_EAP_MOBIKE なしで接続する (既定)
+/// 期待: IKE_AUTH に MOBIKE_SUPPORTED を入れない (既存の動作のまま)。ryke_vpn_update_address は
+///       RYKE_ERR_IKE で断り、セッションはそのまま使える
+#[test]
+fn without_the_mobike_flag_nothing_changes_and_update_address_is_refused() {
+    let (addr, _server, log) = spawn_server_script(UPN, None, Script::Normal);
+    let (s, _owned) = connect_flags(addr, 0);
+    assert!(!log.lock().unwrap().client_offered_mobike);
+    assert_eq!(unsafe { ryke_vpn_update_address(s) }, RYKE_ERR_IKE);
+    assert!(last_error().contains("MOBIKE"), "{}", last_error());
+    assert!(ping(s).is_empty());
+    assert!(log.lock().unwrap().mobike_updates.is_empty());
     unsafe { ryke_vpn_free(s) };
 }
 

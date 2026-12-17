@@ -34,6 +34,7 @@ extern "C" {
 /* RykeEapTlsParams.flags */
 #define RYKE_EAP_TLS13          1u /* also offer TLS 1.3 (default: TLS 1.2 only) */
 #define RYKE_EAP_NO_FORCE_NATT  2u /* no forced NAT-T without a NAT (test setups only) */
+#define RYKE_EAP_MOBIKE         4u /* offer MOBIKE (RFC 4555), see ryke_vpn_update_address */
 
 #define RYKE_MAX_DNS     4
 #define RYKE_MAX_ROUTES 16
@@ -118,6 +119,14 @@ int32_t ryke_vpn_connect_eap_tls(const RykeEapTlsParams *params,
 
 /* Send the IKE SA delete (EAP-TLS sessions, best effort) and free the session. NULL: no-op. */
 int32_t ryke_vpn_disconnect(RykeSession *session);
+
+/*
+ * After the local address changed (Wi-Fi <-> cellular, wake from sleep): move the
+ * EAP-TLS session to a new socket and send UPDATE_SA_ADDRESSES (MOBIKE, RFC 4555).
+ * Needs RYKE_EAP_MOBIKE at connect and a server that accepted it; otherwise
+ * RYKE_ERR_IKE. On failure treat the session as lost and reconnect.
+ */
+int32_t ryke_vpn_update_address(RykeSession *session);
 
 /*
  * This thread's last error text from an EAP-TLS call (UTF-8). Copies at most

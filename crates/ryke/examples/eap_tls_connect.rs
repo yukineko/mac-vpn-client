@@ -6,7 +6,7 @@
 //! cargo run --example eap_tls_connect -- \
 //!     --server vpn.example.com --ca ca.crt --cert user.crt --key user.key \
 //!     --identity alice@example.com [--ping 10.0.0.1] [--count 4] [--tls13] [--stay 60] \
-//!     [--rekey-child-after 3000] [--rekey-ike-after 27000]
+//!     [--rekey-child-after 3000] [--rekey-ike-after 27000] [--mobike [--update-address-every 30]]
 //! ```
 //!
 //! `--rekey-child-after` / `--rekey-ike-after` (seconds) set when the client
@@ -43,13 +43,15 @@ struct Args {
     no_force_natt: bool,
     rekey_child_after: Option<u64>,
     rekey_ike_after: Option<u64>,
+    mobike: bool,
+    update_address_every: Option<u64>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: eap_tls_connect --server HOST[:PORT] --ca CA.pem --cert CERT.pem --key KEY.pem --identity UPN\n\
          \t[--server-name FQDN] [--ping IPv4] [--count N] [--tls13] [--stay SECONDS] [--no-force-natt]\n\
-         \t[--rekey-child-after SECONDS] [--rekey-ike-after SECONDS]"
+         \t[--rekey-child-after SECONDS] [--rekey-ike-after SECONDS] [--mobike [--update-address-every SECONDS]]"
     );
     std::process::exit(2)
 }
@@ -59,6 +61,7 @@ fn parse_args() -> Args {
     let (mut server, mut server_name, mut ca, mut cert, mut key, mut identity) = (None, None, None, None, None, None);
     let (mut ping, mut count, mut tls13, mut stay, mut no_force_natt) = (None, 4u32, false, 0u64, false);
     let (mut rekey_child_after, mut rekey_ike_after) = (None, None);
+    let (mut mobike, mut update_address_every) = (false, None);
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage());
         match a.as_str() {
@@ -71,6 +74,8 @@ fn parse_args() -> Args {
             "--ping" => ping = Some(val().parse().unwrap_or_else(|_| usage())),
             "--count" => count = val().parse().unwrap_or_else(|_| usage()),
             "--stay" => stay = val().parse().unwrap_or_else(|_| usage()),
+            "--mobike" => mobike = true,
+            "--update-address-every" => update_address_every = Some(val().parse().unwrap_or_else(|_| usage())),
             "--rekey-child-after" => rekey_child_after = Some(val().parse().unwrap_or_else(|_| usage())),
             "--rekey-ike-after" => rekey_ike_after = Some(val().parse().unwrap_or_else(|_| usage())),
             "--tls13" => tls13 = true,
@@ -92,6 +97,8 @@ fn parse_args() -> Args {
         no_force_natt,
         rekey_child_after,
         rekey_ike_after,
+        mobike,
+        update_address_every,
     }
 }
 
@@ -190,7 +197,12 @@ fn run() -> Result<(), String> {
     let mut entropy = OsEntropy::new().map_err(|e| e.to_string())?;
     eprintln!("connecting to {server} ({server_name}) as {} …", a.identity);
     let t0 = Instant::now();
-    let mut s = ryke::ikev2::eap_tls_client::connect(&mut entropy, &opts, cfg).map_err(|e| format!("connect failed: {e}"))?;
+    let features = ryke::ConnectFeatures::default().mobike(a.mobike);
+    let mut s = ryke::ikev2::eap_tls_client::connect_with_features(&mut entropy, &opts, cfg, &features)
+        .map_err(|e| format!("connect failed: {e}"))?;
+    if a.mobike {
+        println!("  MOBIKE:       {}", if s.mobike { "in use" } else { "not accepted by the server" });
+    }
     println!("ESTABLISHED in {} ms", t0.elapsed().as_millis());
     println!("  NAT-T:        {} (peer {})", s.natt, s.peer);
     println!("  IKE SPIs:     {:016x}_i {:016x}_r", s.sa.spi_i, s.sa.spi_r);
@@ -240,7 +252,17 @@ fn run() -> Result<(), String> {
     let (mut next_ping, mut seq) = (Instant::now() + Duration::from_secs(5), 100u16);
     let id = (std::process::id() & 0xffff) as u16;
     let mut stay_replies = (0, 0);
+    let mut next_move = a.update_address_every.map(|e| Instant::now() + Duration::from_secs(e));
     while Instant::now() < until {
+        // Simulate a change of network: move to a new socket (new source port) and
+        // tell the server with UPDATE_SA_ADDRESSES.
+        if let (Some(at), Some(every)) = (next_move, a.update_address_every) {
+            if Instant::now() >= at {
+                s.update_address(&mut entropy).map_err(|e| format!("update_address: {e}"))?;
+                println!("  [{:>4}s] moved to a new socket (MOBIKE UPDATE_SA_ADDRESSES answered)", t0.elapsed().as_secs());
+                next_move = Some(Instant::now() + Duration::from_secs(every));
+            }
+        }
         s.keepalive(Duration::from_secs(20)).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_secs(1))).map_err(|e| e.to_string())?;
         match s.recv(&mut entropy) {

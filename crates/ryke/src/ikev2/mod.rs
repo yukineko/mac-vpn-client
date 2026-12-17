@@ -23,6 +23,7 @@ pub mod informational;
 pub mod rekey;
 pub mod ike_rekey;
 pub mod initiator_rekey;
+pub mod session_mobike;
 pub mod session_rekey;
 pub mod mobike;
 pub mod client;
