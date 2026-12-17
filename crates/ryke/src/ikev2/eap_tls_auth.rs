@@ -223,7 +223,7 @@ impl EapTlsInitiator {
             .collect();
         let Some(leaf) = certs.first() else { return fail("server sent no CERT") };
         let octets = responder_signed_octets(&self.sa.resp_message, &self.sa.ni, &self.sa.keys.sk_pr, idr);
-        crate::ikev2::sign::verify_cert_auth(
+        crate::ikev2::sign::verify_cert_auth_detailed(
             leaf,
             &certs[1..],
             &self.cfg.cas,
