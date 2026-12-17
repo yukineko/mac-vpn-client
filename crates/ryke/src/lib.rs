@@ -87,7 +87,7 @@ pub use ikev2::eap_tls_auth::{
     aes256_sha256_modp2048_offer, EapTlsConfig, EapTlsEvent, EapTlsFailure, EapTlsInitiator,
 };
 pub use ikev2::eap_tls_client::{
-    CloseReason, ConnectOptions, Received, Session as EapTlsSession, DEFAULT_REKEY_CHILD_AFTER,
+    CloseReason, ConnectFeatures, ConnectOptions, Received, Session as EapTlsSession, DEFAULT_REKEY_CHILD_AFTER,
     DEFAULT_REKEY_IKE_AFTER,
 };
 /// Re-exported so callers can build [`EapTlsConfig::tls`] without a direct dependency.

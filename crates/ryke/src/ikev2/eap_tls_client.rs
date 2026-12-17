@@ -144,12 +144,15 @@ pub struct Session {
     pub natt: bool,
     /// The server announced N(IKEV2_FRAGMENTATION_SUPPORTED) in `IKE_SA_INIT`.
     pub peer_fragmentation: bool,
+    /// MOBIKE (RFC 4555) is in use: offered via [`ConnectFeatures::mobike`] and
+    /// accepted by the server. Enables [`Session::update_address`].
+    pub mobike: bool,
     /// Collects `SKF` fragments of the server's INFORMATIONAL requests.
     pub(crate) reasm: Reassembler,
     pub(crate) socket: UdpSocket,
     /// Next Message ID for requests *we* initiate.
     pub(crate) next_req_id: u32,
-    last_keepalive: Instant,
+    pub(crate) last_keepalive: Instant,
     /// Retransmission policy for the exchanges the session starts itself.
     pub(crate) timeout: Duration,
     pub(crate) attempts: u32,
@@ -246,12 +249,41 @@ fn local_ip_towards(server: SocketAddr) -> io::Result<IpAddr> {
     Ok(probe.local_addr()?.ip())
 }
 
+/// Optional protocol features for [`connect_with_features`], all off by
+/// default. Set them with the builder methods, so that adding one later does
+/// not break callers.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectFeatures {
+    mobike: bool,
+}
+
+impl ConnectFeatures {
+    /// Offer MOBIKE (RFC 4555): if the server accepts it,
+    /// [`Session::update_address`] keeps the session across a change of our
+    /// local address (Wi-Fi ⇔ cellular, wake from sleep) without a new login.
+    pub fn mobike(mut self, on: bool) -> Self {
+        self.mobike = on;
+        self
+    }
+}
+
 /// Run `IKE_SA_INIT` + EAP-TLS `IKE_AUTH` and return the established session.
-/// `cfg.id` is used as IDi as given.
+/// `cfg.id` is used as IDi as given. Same as [`connect_with_features`] with no
+/// optional feature.
 pub fn connect(
     entropy: &mut impl Entropy,
     opts: &ConnectOptions,
     cfg: EapTlsConfig,
+) -> Result<Session, EapTlsFailure> {
+    connect_with_features(entropy, opts, cfg, &ConnectFeatures::default())
+}
+
+/// [`connect`] with optional protocol features.
+pub fn connect_with_features(
+    entropy: &mut impl Entropy,
+    opts: &ConnectOptions,
+    cfg: EapTlsConfig,
+    features: &ConnectFeatures,
 ) -> Result<Session, EapTlsFailure> {
     let bind = if opts.server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let sock = UdpSocket::bind(bind).map_err(io_fail)?;
@@ -292,6 +324,9 @@ pub fn connect(
     entropy.fill(&mut spi_bytes);
     let local_spi = u32::from_be_bytes(spi_bytes) | 0x0100_0000; // non-zero, outside 1..255
     let mut init = EapTlsInitiator::new(sa, cfg, local_spi)?;
+    if features.mobike {
+        init.offer_mobike();
+    }
     let mut msg = init.start(entropy)?;
     let mut msg_id = 1u32;
     let mut reasm = Reassembler::new();
@@ -306,6 +341,7 @@ pub fn connect(
             EapTlsEvent::Established { peer_child_spi, tunnel } => break (peer_child_spi, tunnel),
         }
     };
+    let mobike = init.peer_supports_mobike();
     let sa = init.sa().clone();
     let child = if sa.suite.integ_id.is_some() {
         ChildSa::derive_cbc_hmac(&sa.keys.sk_d, &sa.ni, &sa.nr, Role::Initiator, local_spi, peer_spi)
@@ -321,6 +357,7 @@ pub fn connect(
         peer,
         natt,
         peer_fragmentation,
+        mobike,
         reasm: Reassembler::new(),
         socket: sock,
         next_req_id: msg_id + 1,

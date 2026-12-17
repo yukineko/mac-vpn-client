@@ -113,6 +113,21 @@ impl Session {
         self.pending_rekey.as_ref().is_some_and(|p| f(&p.kind))
     }
 
+    /// Send a rekey request that waits to be sent again now, instead of at its
+    /// scheduled time (e.g. right after moving to a new address). `Some` means
+    /// the session is over.
+    pub(crate) fn flush_pending_rekey(&mut self, entropy: &mut impl Entropy) -> Option<CloseReason> {
+        let now = Instant::now();
+        if self.pending_is(|k| matches!(k, PendingKind::Child { .. })) {
+            self.child_rekey_at = now;
+        } else if self.pending_is(|k| matches!(k, PendingKind::Ike { .. })) {
+            self.ike_rekey_at = now;
+        } else {
+            return None;
+        }
+        self.run_due_rekeys(entropy)
+    }
+
     /// After a rekey attempt: on no response, schedule the unchanged request to
     /// be sent again (up to [`MAX_REKEY_RETRIES`] times); otherwise the session
     /// is over if the attempt failed.
@@ -168,7 +183,7 @@ impl Session {
         self.socket.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).map_err(io_fail)
     }
 
-    fn take_req_id(&mut self) -> u32 {
+    pub(crate) fn take_req_id(&mut self) -> u32 {
         let id = self.next_req_id;
         self.next_req_id += 1;
         id

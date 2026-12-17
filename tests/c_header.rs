@@ -35,6 +35,7 @@ fn ffi_functions_match_header_signatures() {
         *mut RykeTunnelInfo,
     ) -> i32 = ryke_eval::ffi::ryke_vpn_connect_eap_tls;
     let _: unsafe extern "C" fn(*mut RykeSession) -> i32 = ryke_eval::ffi::ryke_vpn_disconnect;
+    let _: unsafe extern "C" fn(*mut RykeSession) -> i32 = ryke_eval::ffi::ryke_vpn_update_address;
     let _: unsafe extern "C" fn(*mut c_char, usize) -> usize = ryke_eval::ffi::ryke_vpn_last_error;
     let _: unsafe extern "C" fn(
         SignFn,
@@ -297,7 +298,7 @@ fn c_smoke_matches_rust_layout_and_codes() {
     assert_eq!(num(&m, "failures"), 0);
 
     // EAP-TLS additions.
-    use ryke_eval::ffi::{RykeEapTlsParams, RYKE_EAP_NO_FORCE_NATT, RYKE_EAP_TLS13, RYKE_ERR_CLOSED};
+    use ryke_eval::ffi::{RykeEapTlsParams, RYKE_EAP_MOBIKE, RYKE_EAP_NO_FORCE_NATT, RYKE_EAP_TLS13, RYKE_ERR_CLOSED};
     assert_eq!(num(&m, "sizeof.RykeEapTlsParams"), size_of::<RykeEapTlsParams>() as i64);
     for (f, off) in [
         ("server", offset_of!(RykeEapTlsParams, server)),
@@ -324,6 +325,7 @@ fn c_smoke_matches_rust_layout_and_codes() {
     assert_eq!(num(&m, "const.RYKE_ERR_CLOSED"), -7);
     assert_eq!(num(&m, "const.RYKE_EAP_TLS13"), RYKE_EAP_TLS13 as i64);
     assert_eq!(num(&m, "const.RYKE_EAP_NO_FORCE_NATT"), RYKE_EAP_NO_FORCE_NATT as i64);
+    assert_eq!(num(&m, "const.RYKE_EAP_MOBIKE"), RYKE_EAP_MOBIKE as i64);
     assert_eq!(num(&m, "eap.null_params"), RYKE_ERR_ARG as i64);
     for (k, v) in &m {
         if k.starts_with("check.") {
