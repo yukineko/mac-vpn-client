@@ -36,6 +36,40 @@ int main(void) {
                      uint8_t *, size_t, size_t *) = ryke_vpn_build_csr;
     CHECK("fn_pointers_nonnull",
           p_connect && p_send && p_recv && p_free && p_rot && p_csr);
+    int32_t (*p_eap)(const RykeEapTlsParams *, RykeSession **, RykeTunnelInfo *) = ryke_vpn_connect_eap_tls;
+    int32_t (*p_disc)(RykeSession *) = ryke_vpn_disconnect;
+    size_t (*p_err)(char *, size_t) = ryke_vpn_last_error;
+    CHECK("eap_fn_pointers_nonnull", p_eap && p_disc && p_err);
+    printf("const.RYKE_ERR_CLOSED=%d\n", RYKE_ERR_CLOSED);
+    printf("const.RYKE_EAP_TLS13=%u\n", RYKE_EAP_TLS13);
+    printf("const.RYKE_EAP_NO_FORCE_NATT=%u\n", RYKE_EAP_NO_FORCE_NATT);
+    SZ(RykeEapTlsParams);
+    OFF(RykeEapTlsParams, server);
+    OFF(RykeEapTlsParams, server_name);
+    OFF(RykeEapTlsParams, eap_identity);
+    OFF(RykeEapTlsParams, ca_der);
+    OFF(RykeEapTlsParams, ca_len);
+    OFF(RykeEapTlsParams, client_chain_der);
+    OFF(RykeEapTlsParams, client_chain_len);
+    OFF(RykeEapTlsParams, client_key_der);
+    OFF(RykeEapTlsParams, client_key_len);
+    OFF(RykeEapTlsParams, sign);
+    OFF(RykeEapTlsParams, sign_ctx);
+    OFF(RykeEapTlsParams, now_unix);
+    OFF(RykeEapTlsParams, timeout_ms);
+    OFF(RykeEapTlsParams, attempts);
+    OFF(RykeEapTlsParams, flags);
+    {
+        RykeSession *es = (RykeSession *)1;
+        RykeTunnelInfo ei;
+        int32_t rc = ryke_vpn_connect_eap_tls(NULL, &es, &ei);
+        char msg[128];
+        size_t n = ryke_vpn_last_error(msg, sizeof msg);
+        printf("eap.null_params=%d\n", rc);
+        CHECK("eap_null_session_cleared", es == NULL);
+        CHECK("eap_last_error_set", n > 0 && msg[0] != 0);
+        CHECK("disconnect_null_ok", ryke_vpn_disconnect(NULL) == RYKE_OK);
+    }
 
     /* Constants. */
     printf("const.RYKE_OK=%d\n", RYKE_OK);

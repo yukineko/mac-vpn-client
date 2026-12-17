@@ -49,7 +49,8 @@ for variant in debug release; do
 done
 # -S: drop debug symbols only. The exported ryke_vpn_* symbols must stay.
 strip -S dist/release/libryke_eval.a
-cp include/ryke_vpn.h dist/include/
+cp include/ryke_vpn.h include/module.modulemap dist/include/
+mkdir -p dist/swift && cp swift/RykeVPN.swift dist/swift/
 
 for variant in debug release; do
     if strings "dist/$variant/libryke_eval.a" | grep -q -e "$HOME" -e "$root"; then

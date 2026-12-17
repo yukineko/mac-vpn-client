@@ -83,6 +83,90 @@ pub fn client_config(
     Ok(Arc::new(cfg))
 }
 
+/// Like [`client_config`], but the client key lives outside the process (e.g. a
+/// Secure Enclave key): TLS client signatures are made by `signer` as ECDSA
+/// P-256 over SHA-256 (`ecdsa_secp256r1_sha256`). `chain[0]` must carry the
+/// signer's public key.
+pub fn client_config_with_signer(
+    cas: &[Vec<u8>],
+    chain: Vec<Vec<u8>>,
+    signer: Arc<dyn crate::ikev2::sign::ExternalSigner>,
+    versions: TlsVersions,
+) -> Result<Arc<ClientConfig>, IkeError> {
+    let mut roots = RootCertStore::empty();
+    for ca in cas {
+        roots.add(CertificateDer::from(ca.clone())).map_err(|_| IkeError::Crypto("bad CA certificate"))?;
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let vers: &[&'static rustls::SupportedProtocolVersion] = match versions {
+        TlsVersions::Tls12 => &[&rustls::version::TLS12],
+        TlsVersions::Tls12And13 => &[&rustls::version::TLS13, &rustls::version::TLS12],
+    };
+    let chain: Vec<CertificateDer<'static>> = chain.into_iter().map(CertificateDer::from).collect();
+    let key = Arc::new(ExternalTlsKey(signer));
+    let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, key));
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(vers)
+        .map_err(|_| IkeError::Crypto("TLS version set unsupported"))?
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(FixedClientCert(certified)));
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for FixedClientCert {
+    fn resolve(&self, _hints: &[&[u8]], _schemes: &[rustls::SignatureScheme]) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+struct ExternalTlsKey(Arc<dyn crate::ikev2::sign::ExternalSigner>);
+
+impl std::fmt::Debug for ExternalTlsKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExternalTlsKey(ECDSA P-256)")
+    }
+}
+
+impl rustls::sign::SigningKey for ExternalTlsKey {
+    fn choose_scheme(&self, offered: &[rustls::SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .then(|| Box::new(ExternalTlsSigner(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+    }
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::ECDSA
+    }
+}
+
+struct ExternalTlsSigner(Arc<dyn crate::ikev2::sign::ExternalSigner>);
+
+impl std::fmt::Debug for ExternalTlsSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExternalTlsSigner")
+    }
+}
+
+impl rustls::sign::Signer for ExternalTlsSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        use sha2::Digest;
+        let digest: [u8; 32] = sha2::Sha256::digest(message).into();
+        self.0
+            .sign_digest_p256(&digest)
+            .map_err(|_| rustls::Error::General("external signer failed".into()))
+    }
+    fn scheme(&self) -> rustls::SignatureScheme {
+        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+    }
+}
+
 /// Encode EAP-TLS method data (`Type | Flags | [Length] | data`).
 fn method_data(flag_bits: u8, total_len: Option<usize>, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + data.len());
@@ -459,5 +543,33 @@ mod tests {
         let d = method_data(flags::MORE, Some(5000), &[1, 2, 3]);
         let (f, n, tls) = parse_method_data(&d).unwrap();
         assert_eq!((f & flags::MORE, n, tls), (flags::MORE, Some(5000), &[1u8, 2, 3][..]));
+    }
+
+    #[test]
+    fn external_signer_client_auth_tls12_and_13() {
+        use crate::ikev2::sign::ExternalSigner;
+        struct Soft(p256::ecdsa::SigningKey);
+        impl ExternalSigner for Soft {
+            fn sign_digest_p256(&self, digest: &[u8; 32]) -> Result<Vec<u8>, IkeError> {
+                use p256::ecdsa::signature::hazmat::PrehashSigner;
+                let sig: p256::ecdsa::Signature = self.0.sign_prehash(digest).map_err(|_| IkeError::Crypto("sign"))?;
+                Ok(sig.to_der().as_bytes().to_vec())
+            }
+        }
+        use p256::pkcs8::DecodePrivateKey;
+        let pem = String::from_utf8(fixture("client_ec.pk8.pem")).unwrap();
+        let key = p256::ecdsa::SigningKey::from_pkcs8_pem(&pem).unwrap();
+        for v in [TlsVersions::Tls12, TlsVersions::Tls12And13] {
+            let cfg = client_config_with_signer(
+                &[fixture("ca.der")],
+                vec![fixture("client_ec.der")],
+                Arc::new(Soft(key.clone())),
+                v,
+            )
+            .unwrap();
+            let p = EapTlsPeer::new(cfg, "vpn.test.local").unwrap();
+            let (p, s, _) = run(p, EapTlsServer::new(v)).unwrap();
+            assert_eq!(p.msk().unwrap(), s.msk());
+        }
     }
 }

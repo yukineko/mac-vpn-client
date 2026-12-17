@@ -45,6 +45,8 @@ pub enum Received {
     Control,
     /// The server deleted the IKE SA (or the CHILD SA): the session is over.
     Closed,
+    /// Nothing arrived within the read timeout.
+    Timeout,
 }
 
 /// An established EAP-TLS session.
@@ -253,6 +255,9 @@ impl Session {
         let mut buf = vec![0u8; 65535];
         let (n, from) = match self.socket.recv_from(&mut buf) {
             Ok(x) => x,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Ok(Received::Timeout)
+            }
             Err(e) => return Err(io_fail(e)),
         };
         if from.ip() != self.peer.ip() {
@@ -264,14 +269,18 @@ impl Session {
                 return Ok(Received::Control);
             }
             if let Some(ike) = unwrap_ike_4500(d) {
-                return self.handle_ike(ike, entropy);
+                return self.handle_ike(ike, entropy).or(Ok(Received::Control));
             }
-        } else if from.port() == self.peer.port() && IkeHeader::parse(d).is_ok() && d.len() >= 28 && d[17] == 0x20 {
-            // On :500 without NAT-T, ESP would arrive as IP protocol 50, not here.
-            return self.handle_ike(d, entropy);
+        } else if d.len() >= IkeHeader::LEN && d[..8] == self.sa.spi_i.to_be_bytes() {
+            // Without NAT-T, IKE and (in this userspace data plane) ESP share the
+            // socket: an IKE message starts with our IKE SPI, ESP with our ESP SPI.
+            return self.handle_ike(d, entropy).or(Ok(Received::Control));
         }
-        let (inner, nh) = self.child.inbound.open(d)?;
-        Ok(Received::Packet(inner, nh))
+        // Undecryptable / replayed ESP is dropped, not fatal.
+        match self.child.inbound.open(d) {
+            Ok((inner, nh)) => Ok(Received::Packet(inner, nh)),
+            Err(_) => Ok(Received::Control),
+        }
     }
 
     fn handle_ike(&mut self, msg: &[u8], entropy: &mut impl Entropy) -> Result<Received, EapTlsFailure> {

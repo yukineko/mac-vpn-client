@@ -74,7 +74,8 @@ for variant in debug release; do
         "x86_64=$target_dir/x86_64-apple-darwin/$variant/libryke_eval.a"
 done
 strip -S dist/linux-x86_64/release/libryke_eval.a
-cp include/ryke_vpn.h dist/include/
+cp include/ryke_vpn.h include/module.modulemap dist/include/
+mkdir -p dist/swift && cp swift/RykeVPN.swift dist/swift/
 
 for f in dist/linux-x86_64/*/libryke_eval.a dist/macos-universal/*/libryke_eval.a; do
     if strings "$f" | grep -q -e "$HOME" -e "$root"; then

@@ -8,19 +8,19 @@
 
 use std::ffi::{c_char, c_void, CStr};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use der::Decode;
 use p256::ecdsa::VerifyingKey;
 use ryke::{
     AuthConfig, Client, DriverError, Entropy, ExternalSigner, Identification, IkeError, LocalAuth,
-    OsEntropy, PeerAuth, SigningKey, Tunnel,
+    OsEntropy, PeerAuth, Received, SigningKey, Tunnel,
 };
 use x509_cert::Certificate;
 
@@ -31,6 +31,13 @@ pub const RYKE_ERR_SIGNER: i32 = -3;
 pub const RYKE_ERR_BUFFER: i32 = -4;
 pub const RYKE_ERR_TIMEOUT: i32 = -5;
 pub const RYKE_ERR_PANIC: i32 = -6;
+pub const RYKE_ERR_CLOSED: i32 = -7;
+
+/// `RykeEapTlsParams::flags`: also offer TLS 1.3 (default: TLS 1.2 only).
+pub const RYKE_EAP_TLS13: u32 = 1;
+/// `RykeEapTlsParams::flags`: do not force UDP encapsulation (NAT-T) when no NAT
+/// is detected. ESP then shares the IKE socket on port 500 (test setups only).
+pub const RYKE_EAP_NO_FORCE_NATT: u32 = 2;
 
 pub const RYKE_MAX_DNS: usize = 4;
 pub const RYKE_MAX_ROUTES: usize = 16;
@@ -65,6 +72,37 @@ pub struct RykeConnectParams {
     pub timeout_ms: u32,
 }
 
+/// Parameters for [`ryke_vpn_connect_eap_tls`] (IKEv2 with EAP-TLS client auth).
+#[repr(C)]
+pub struct RykeEapTlsParams {
+    /// "host:port" or "ip:port" of the IKE server (port 500).
+    pub server: *const c_char,
+    /// DNS name the server's IKE and TLS certificates must carry.
+    pub server_name: *const c_char,
+    /// EAP identity (UPN); the server matches it against the client cert CN/SAN.
+    pub eap_identity: *const c_char,
+    /// Trusted CA certificate(s), DER (several may be concatenated).
+    pub ca_der: *const u8,
+    pub ca_len: usize,
+    /// Client certificate chain, DER, leaf first (several may be concatenated).
+    pub client_chain_der: *const u8,
+    pub client_chain_len: usize,
+    /// Client private key as PKCS#8 DER (RSA or EC). NULL: use `sign` instead.
+    pub client_key_der: *const u8,
+    pub client_key_len: usize,
+    /// ECDSA P-256 signing callback (e.g. Secure Enclave), used when
+    /// `client_key_der` is NULL. Same contract as for `ryke_vpn_connect`.
+    pub sign: RykeSignFn,
+    pub sign_ctx: *mut c_void,
+    /// Current time (Unix seconds) for the server certificate validity check.
+    pub now_unix: u64,
+    /// Per-attempt response timeout (0: 3000 ms) and attempts per request (0: 4).
+    pub timeout_ms: u32,
+    pub attempts: u32,
+    /// `RYKE_EAP_*` bits.
+    pub flags: u32,
+}
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct RykeRoute {
@@ -89,8 +127,15 @@ pub struct RykeTunnelInfo {
 /// `*mut Session` in disguise.
 pub enum RykeSession {}
 
+enum Link {
+    /// Certificate-authenticated session (`ryke_vpn_connect`).
+    Cert(Tunnel),
+    /// EAP-TLS session (`ryke_vpn_connect_eap_tls`).
+    Eap { s: ryke::EapTlsSession, entropy: OsEntropy },
+}
+
 struct Session {
-    tunnel: Tunnel,
+    link: Link,
     /// Packet that did not fit the caller's buffer, returned first by the next recv.
     pending: Option<Vec<u8>>,
 }
@@ -232,7 +277,7 @@ unsafe fn connect_inner(
     match result {
         Ok((tunnel, tcfg)) => {
             fill_info(&tcfg, &mut *out_info);
-            let s = Box::new(Session { tunnel, pending: None });
+            let s = Box::new(Session { link: Link::Cert(tunnel), pending: None });
             *out_session = Box::into_raw(s) as *mut RykeSession;
             RYKE_OK
         }
@@ -262,6 +307,159 @@ pub unsafe extern "C" fn ryke_vpn_connect(
         .unwrap_or(RYKE_ERR_PANIC)
 }
 
+// ---------------------------------------------------------------- EAP-TLS connect
+
+/// NAT keepalive interval on an EAP-TLS session (RFC 3948 suggests 20 s).
+const KEEPALIVE: Duration = Duration::from_secs(20);
+
+thread_local! {
+    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Record `msg` as this thread's last error text and return `rc`.
+fn fail(rc: i32, msg: &str) -> i32 {
+    LAST_ERROR.with(|e| *e.borrow_mut() = msg.to_string());
+    rc
+}
+
+/// Copy this thread's last error text (UTF-8, NUL-terminated, truncated to
+/// `cap`) into `buf`. Returns the full text length (without NUL). Set by
+/// `ryke_vpn_connect_eap_tls` and by failures on EAP-TLS sessions.
+#[no_mangle]
+pub unsafe extern "C" fn ryke_vpn_last_error(buf: *mut c_char, cap: usize) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|e| {
+            let e = e.borrow();
+            if !buf.is_null() && cap > 0 {
+                let n = e.len().min(cap - 1);
+                ptr::copy_nonoverlapping(e.as_ptr(), buf as *mut u8, n);
+                *buf.add(n) = 0;
+            }
+            e.len()
+        })
+    }))
+    .unwrap_or(0)
+}
+
+/// Split concatenated DER certificates. `None` if any is malformed.
+fn split_der_certs(mut der: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    use der::{Decode as _, Reader as _};
+    while !der.is_empty() {
+        let mut r = der::SliceReader::new(der).ok()?;
+        Certificate::decode(&mut r).ok()?;
+        let len = u32::from(r.position()) as usize;
+        out.push(der[..len].to_vec());
+        der = &der[len..];
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+unsafe fn connect_eap_tls_inner(
+    params: *const RykeEapTlsParams,
+    out_session: *mut *mut RykeSession,
+    out_info: *mut RykeTunnelInfo,
+) -> i32 {
+    use ryke::ikev2::eap_tls::{client_config, client_config_with_signer};
+    use ryke::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use ryke::{aes256_sha256_modp2048_offer, ConnectOptions, EapTlsConfig, TlsVersions};
+
+    if params.is_null() || out_info.is_null() {
+        return fail(RYKE_ERR_ARG, "params/out_info is NULL");
+    }
+    let p = &*params;
+    let (Some(server), Some(server_name), Some(identity)) = (cstr(p.server), cstr(p.server_name), cstr(p.eap_identity))
+    else {
+        return fail(RYKE_ERR_ARG, "server, server_name and eap_identity are required (UTF-8)");
+    };
+    let Some(server_addr) = server.to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())) else {
+        return fail(RYKE_ERR_ARG, "server must be host:port with an IPv4 address");
+    };
+    let Some(cas) = bytes(p.ca_der, p.ca_len).and_then(split_der_certs) else {
+        return fail(RYKE_ERR_ARG, "ca_der is missing or not DER certificates");
+    };
+    let Some(chain) = bytes(p.client_chain_der, p.client_chain_len).and_then(split_der_certs) else {
+        return fail(RYKE_ERR_ARG, "client_chain_der is missing or not DER certificates");
+    };
+    let versions = if p.flags & RYKE_EAP_TLS13 != 0 { TlsVersions::Tls12And13 } else { TlsVersions::Tls12 };
+
+    let failed = Arc::new(AtomicBool::new(false));
+    let tls = match (bytes(p.client_key_der, p.client_key_len), p.sign) {
+        (Some(key), _) => {
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+            client_config(&cas, chain, key, versions)
+        }
+        (None, Some(sign)) => {
+            let signer = CallbackSigner { f: sign, ctx: p.sign_ctx, failed: failed.clone() };
+            client_config_with_signer(&cas, chain, Arc::new(signer), versions)
+        }
+        (None, None) => return fail(RYKE_ERR_ARG, "give client_key_der or a sign callback"),
+    };
+    let tls = match tls {
+        Ok(t) => t,
+        Err(e) => return fail(RYKE_ERR_ARG, &format!("TLS configuration: {e}")),
+    };
+
+    let local_ip = match std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+        s.connect(server_addr)?;
+        s.local_addr()
+    }) {
+        Ok(a) => match a.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            _ => std::net::Ipv4Addr::UNSPECIFIED,
+        },
+        Err(e) => return fail(RYKE_ERR_IKE, &format!("network: {e}")),
+    };
+    let cfg = EapTlsConfig {
+        // IDi = our LAN IPv4 (ID_IPV4_ADDR), as native EAP clients send.
+        id: Identification { id_type: 1, data: local_ip.octets().to_vec() },
+        eap_identity: identity.as_bytes().to_vec(),
+        cas,
+        server_name: server_name.to_string(),
+        now_unix: p.now_unix,
+        tls,
+    };
+    let opts = ConnectOptions {
+        server: server_addr,
+        offer: aes256_sha256_modp2048_offer(),
+        force_natt: p.flags & RYKE_EAP_NO_FORCE_NATT == 0,
+        timeout: Duration::from_millis(if p.timeout_ms == 0 { 3000 } else { p.timeout_ms as u64 }),
+        attempts: if p.attempts == 0 { 4 } else { p.attempts },
+    };
+    let mut entropy = match OsEntropy::new() {
+        Ok(e) => e,
+        Err(e) => return fail(RYKE_ERR_IKE, &format!("entropy: {e}")),
+    };
+    match ryke::ikev2::eap_tls_client::connect(&mut entropy, &opts, cfg) {
+        Ok(s) => {
+            fill_info(&s.tunnel, &mut *out_info);
+            let sess = Box::new(Session { link: Link::Eap { s, entropy }, pending: None });
+            *out_session = Box::into_raw(sess) as *mut RykeSession;
+            fail(RYKE_OK, "")
+        }
+        Err(e) if failed.load(Ordering::SeqCst) => fail(RYKE_ERR_SIGNER, &e.0),
+        Err(e) if e.0.starts_with("no response") => fail(RYKE_ERR_TIMEOUT, &e.0),
+        Err(e) => fail(RYKE_ERR_IKE, &e.0),
+    }
+}
+
+/// Connect with IKEv2 + EAP-TLS (strongSwan `rightauth=eap-tls`). On success the
+/// session works with `ryke_vpn_send` / `ryke_vpn_recv` like a certificate one;
+/// end it with `ryke_vpn_disconnect`. On failure `ryke_vpn_last_error` says why.
+#[no_mangle]
+pub unsafe extern "C" fn ryke_vpn_connect_eap_tls(
+    params: *const RykeEapTlsParams,
+    out_session: *mut *mut RykeSession,
+    out_info: *mut RykeTunnelInfo,
+) -> i32 {
+    if out_session.is_null() {
+        return fail(RYKE_ERR_ARG, "out_session is NULL");
+    }
+    *out_session = ptr::null_mut();
+    catch_unwind(AssertUnwindSafe(|| connect_eap_tls_inner(params, out_session, out_info)))
+        .unwrap_or_else(|_| fail(RYKE_ERR_PANIC, "panic"))
+}
+
 // ---------------------------------------------------------------- data plane
 
 #[no_mangle]
@@ -274,9 +472,20 @@ pub unsafe extern "C" fn ryke_vpn_send(s: *mut RykeSession, packet: *const u8, l
             return RYKE_ERR_ARG;
         };
         let sess = &mut *(s as *mut Session);
-        match sess.tunnel.send(pkt, NEXT_HEADER_IPV4) {
-            Ok(()) => RYKE_OK,
-            Err(e) => map_driver_err(&e),
+        match &mut sess.link {
+            Link::Cert(t) => match t.send(pkt, NEXT_HEADER_IPV4) {
+                Ok(()) => RYKE_OK,
+                Err(e) => map_driver_err(&e),
+            },
+            Link::Eap { s, .. } => {
+                if let Err(e) = s.keepalive(KEEPALIVE) {
+                    return fail(RYKE_ERR_IKE, &e.0);
+                }
+                match s.send(pkt, NEXT_HEADER_IPV4) {
+                    Ok(()) => RYKE_OK,
+                    Err(e) => fail(RYKE_ERR_IKE, &e.0),
+                }
+            }
         }
     }))
     .unwrap_or(RYKE_ERR_PANIC)
@@ -297,19 +506,21 @@ pub unsafe extern "C" fn ryke_vpn_recv(
         let sess = &mut *(s as *mut Session);
         let pkt = match sess.pending.take() {
             Some(p) => p,
-            None => {
-                if sess
-                    .tunnel
-                    .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1) as u64)))
-                    .is_err()
-                {
-                    return RYKE_ERR_IKE;
+            None => match &mut sess.link {
+                Link::Cert(t) => {
+                    if t.set_read_timeout(Some(Duration::from_millis(timeout_ms.max(1) as u64))).is_err() {
+                        return RYKE_ERR_IKE;
+                    }
+                    match t.recv() {
+                        Ok((p, _nh)) => p,
+                        Err(e) => return map_driver_err(&e),
+                    }
                 }
-                match sess.tunnel.recv() {
-                    Ok((p, _nh)) => p,
-                    Err(e) => return map_driver_err(&e),
-                }
-            }
+                Link::Eap { s, entropy } => match eap_recv(s, entropy, timeout_ms) {
+                    Ok(p) => p,
+                    Err(rc) => return rc,
+                },
+            },
         };
         *out_len = pkt.len();
         if pkt.len() > cap {
@@ -318,6 +529,50 @@ pub unsafe extern "C" fn ryke_vpn_recv(
         }
         ptr::copy_nonoverlapping(pkt.as_ptr(), buf, pkt.len());
         RYKE_OK
+    }))
+    .unwrap_or(RYKE_ERR_PANIC)
+}
+
+/// Wait up to `timeout_ms` for an inner packet on an EAP-TLS session, handling
+/// IKE housekeeping (DPD replies, NAT keepalives) in between.
+fn eap_recv(s: &mut ryke::EapTlsSession, entropy: &mut OsEntropy, timeout_ms: u32) -> Result<Vec<u8>, i32> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    loop {
+        if let Err(e) = s.keepalive(KEEPALIVE) {
+            return Err(fail(RYKE_ERR_IKE, &e.0));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(RYKE_ERR_TIMEOUT);
+        }
+        if s.set_read_timeout(Some(left.min(KEEPALIVE))).is_err() {
+            return Err(RYKE_ERR_IKE);
+        }
+        match s.recv(entropy) {
+            Ok(Received::Packet(p, _)) => return Ok(p),
+            Ok(Received::Closed) => return Err(fail(RYKE_ERR_CLOSED, "server deleted the SA")),
+            Ok(Received::Control | Received::Timeout) => continue,
+            Err(e) => return Err(fail(RYKE_ERR_IKE, &e.0)),
+        }
+    }
+}
+
+/// End a session: for an EAP-TLS session, send the IKE SA delete to the server
+/// (best effort), then free it like [`ryke_vpn_free`]. NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn ryke_vpn_disconnect(s: *mut RykeSession) -> i32 {
+    if s.is_null() {
+        return RYKE_OK;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let sess = Box::from_raw(s as *mut Session);
+        match sess.link {
+            Link::Eap { s, mut entropy } => match s.close(&mut entropy) {
+                Ok(()) => RYKE_OK,
+                Err(e) => fail(RYKE_ERR_IKE, &e.0),
+            },
+            Link::Cert(_) => RYKE_OK,
+        }
     }))
     .unwrap_or(RYKE_ERR_PANIC)
 }

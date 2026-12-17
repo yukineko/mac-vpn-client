@@ -1,0 +1,8 @@
+module CRykeVPN {
+    header "ryke_vpn.h"
+    link "ryke_eval"
+    link framework "Security"
+    link framework "CoreFoundation"
+    link "iconv"
+    export *
+}

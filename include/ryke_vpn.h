@@ -29,6 +29,11 @@ extern "C" {
 #define RYKE_ERR_BUFFER   (-4) /* output buffer too small; required length written to *out_len */
 #define RYKE_ERR_TIMEOUT  (-5) /* no packet within timeout */
 #define RYKE_ERR_PANIC    (-6) /* internal panic caught at the FFI boundary */
+#define RYKE_ERR_CLOSED   (-7) /* the server deleted the SA (EAP-TLS sessions) */
+
+/* RykeEapTlsParams.flags */
+#define RYKE_EAP_TLS13          1u /* also offer TLS 1.3 (default: TLS 1.2 only) */
+#define RYKE_EAP_NO_FORCE_NATT  2u /* no forced NAT-T without a NAT (test setups only) */
 
 #define RYKE_MAX_DNS     4
 #define RYKE_MAX_ROUTES 16
@@ -73,6 +78,51 @@ typedef struct RykeTunnelInfo {
     uint32_t route_count;
     RykeRoute routes[RYKE_MAX_ROUTES];
 } RykeTunnelInfo;
+
+/*
+ * Parameters for ryke_vpn_connect_eap_tls: IKEv2 (aes256-sha256-modp2048) with
+ * EAP-TLS client authentication against a strongSwan `rightauth=eap-tls`,
+ * `eap_identity=%identity` server. The server authenticates with its certificate
+ * (verified against ca_der and server_name) before any EAP data is sent.
+ */
+typedef struct RykeEapTlsParams {
+    const char *server;           /* "host:port" or "ip:port" (IKE, port 500), IPv4 */
+    const char *server_name;      /* DNS name in the server certificate SAN */
+    const char *eap_identity;     /* EAP identity (UPN), must match the client cert CN/SAN */
+    const uint8_t *ca_der;        /* trusted CA cert(s), DER, may be concatenated */
+    size_t ca_len;
+    const uint8_t *client_chain_der; /* client cert chain, DER, leaf first, may be concatenated */
+    size_t client_chain_len;
+    const uint8_t *client_key_der;   /* PKCS#8 DER private key (RSA/EC); NULL: use sign */
+    size_t client_key_len;
+    ryke_sign_fn sign;            /* ECDSA P-256 callback (e.g. Secure Enclave) when no key */
+    void *sign_ctx;
+    uint64_t now_unix;            /* for the server certificate validity check */
+    uint32_t timeout_ms;          /* per-attempt response timeout; 0 = 3000 */
+    uint32_t attempts;            /* attempts per request; 0 = 4 */
+    uint32_t flags;               /* RYKE_EAP_* */
+} RykeEapTlsParams;
+
+/*
+ * Connect with IKEv2 + EAP-TLS. Moves to UDP 4500 (NAT-T) with UDP-encapsulated
+ * ESP. The session works with ryke_vpn_send / ryke_vpn_recv; while waiting in
+ * ryke_vpn_recv it also answers server DPD and sends NAT keepalives, so call
+ * ryke_vpn_recv regularly. End it with ryke_vpn_disconnect.
+ * On failure *out_session is NULL and ryke_vpn_last_error() describes why.
+ */
+int32_t ryke_vpn_connect_eap_tls(const RykeEapTlsParams *params,
+                                 RykeSession **out_session,
+                                 RykeTunnelInfo *out_info);
+
+/* Send the IKE SA delete (EAP-TLS sessions, best effort) and free the session. NULL: no-op. */
+int32_t ryke_vpn_disconnect(RykeSession *session);
+
+/*
+ * This thread's last error text from an EAP-TLS call (UTF-8). Copies at most
+ * cap-1 bytes plus a NUL into buf (buf may be NULL when cap is 0); returns the
+ * full length.
+ */
+size_t ryke_vpn_last_error(char *buf, size_t cap);
 
 /*
  * Connect (IKE_SA_INIT + IKE_AUTH with certificate) and return a session that

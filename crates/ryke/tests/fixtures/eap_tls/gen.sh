@@ -37,5 +37,20 @@ openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 
 # PKCS#8 copies for rustls.
 openssl pkcs8 -topk8 -nocrypt -in client.key -out client.pk8.pem
 openssl pkcs8 -topk8 -nocrypt -in server.key -out server.pk8.pem
-for f in ca server client; do openssl x509 -in $f.crt -outform DER -out $f.der; done
-rm -f ./*.csr ./*.ext ./*.srl
+
+# P-256 client (the shape of a Secure Enclave key), same subject.
+openssl ecparam -name prime256v1 -genkey -noout -out client_ec.key
+openssl req -new -key client_ec.key -subj "/CN=${UPN}" -out client_ec.csr
+cat > client_ec.ext <<EOF
+basicConstraints=CA:FALSE
+keyUsage = digitalSignature
+extendedKeyUsage = clientAuth
+subjectAltName = email:${UPN}
+EOF
+openssl x509 -req -in client_ec.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 3650 -sha256 \
+    -extfile client_ec.ext -out client_ec.crt 2>/dev/null
+openssl pkcs8 -topk8 -nocrypt -in client_ec.key -out client_ec.pk8.pem
+
+for f in ca server client client_ec; do openssl x509 -in $f.crt -outform DER -out $f.der; done
+# Keep the leaf keys only as PKCS#8; drop the CA key so no new certs can be minted.
+rm -f ./*.csr ./*.ext ./*.srl ./*.key

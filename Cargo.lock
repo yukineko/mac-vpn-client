@@ -745,6 +745,7 @@ dependencies = [
  "der",
  "p256",
  "regex",
+ "rsa",
  "ryke",
  "security-framework",
  "serde_json",

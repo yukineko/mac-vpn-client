@@ -30,6 +30,13 @@ fn ffi_functions_match_header_signatures() {
     let _: unsafe extern "C" fn(*mut RykeSession) = ryke_eval::ffi::ryke_vpn_free;
     let _: extern "C" fn(u64, u64) -> i32 = ryke_eval::ffi::ryke_vpn_needs_rotation;
     let _: unsafe extern "C" fn(
+        *const ryke_eval::ffi::RykeEapTlsParams,
+        *mut *mut RykeSession,
+        *mut RykeTunnelInfo,
+    ) -> i32 = ryke_eval::ffi::ryke_vpn_connect_eap_tls;
+    let _: unsafe extern "C" fn(*mut RykeSession) -> i32 = ryke_eval::ffi::ryke_vpn_disconnect;
+    let _: unsafe extern "C" fn(*mut c_char, usize) -> usize = ryke_eval::ffi::ryke_vpn_last_error;
+    let _: unsafe extern "C" fn(
         SignFn,
         *mut c_void,
         *const u8,
@@ -288,6 +295,34 @@ fn c_smoke_matches_rust_layout_and_codes() {
     assert_eq!(num(&m, "connect.null_all"), RYKE_ERR_ARG as i64);
     assert_eq!(num(&m, "connect.null_params"), RYKE_ERR_ARG as i64);
     assert_eq!(num(&m, "failures"), 0);
+
+    // EAP-TLS additions.
+    use ryke_eval::ffi::{RykeEapTlsParams, RYKE_EAP_NO_FORCE_NATT, RYKE_EAP_TLS13, RYKE_ERR_CLOSED};
+    assert_eq!(num(&m, "sizeof.RykeEapTlsParams"), size_of::<RykeEapTlsParams>() as i64);
+    for (f, off) in [
+        ("server", offset_of!(RykeEapTlsParams, server)),
+        ("server_name", offset_of!(RykeEapTlsParams, server_name)),
+        ("eap_identity", offset_of!(RykeEapTlsParams, eap_identity)),
+        ("ca_der", offset_of!(RykeEapTlsParams, ca_der)),
+        ("ca_len", offset_of!(RykeEapTlsParams, ca_len)),
+        ("client_chain_der", offset_of!(RykeEapTlsParams, client_chain_der)),
+        ("client_chain_len", offset_of!(RykeEapTlsParams, client_chain_len)),
+        ("client_key_der", offset_of!(RykeEapTlsParams, client_key_der)),
+        ("client_key_len", offset_of!(RykeEapTlsParams, client_key_len)),
+        ("sign", offset_of!(RykeEapTlsParams, sign)),
+        ("sign_ctx", offset_of!(RykeEapTlsParams, sign_ctx)),
+        ("now_unix", offset_of!(RykeEapTlsParams, now_unix)),
+        ("timeout_ms", offset_of!(RykeEapTlsParams, timeout_ms)),
+        ("attempts", offset_of!(RykeEapTlsParams, attempts)),
+        ("flags", offset_of!(RykeEapTlsParams, flags)),
+    ] {
+        assert_eq!(num(&m, &format!("offsetof.RykeEapTlsParams.{f}")), off as i64, "offsetof {f}");
+    }
+    assert_eq!(num(&m, "const.RYKE_ERR_CLOSED"), RYKE_ERR_CLOSED as i64);
+    assert_eq!(num(&m, "const.RYKE_ERR_CLOSED"), -7);
+    assert_eq!(num(&m, "const.RYKE_EAP_TLS13"), RYKE_EAP_TLS13 as i64);
+    assert_eq!(num(&m, "const.RYKE_EAP_NO_FORCE_NATT"), RYKE_EAP_NO_FORCE_NATT as i64);
+    assert_eq!(num(&m, "eap.null_params"), RYKE_ERR_ARG as i64);
     for (k, v) in &m {
         if k.starts_with("check.") {
             assert_eq!(v, "1", "smoke {k} failed");
