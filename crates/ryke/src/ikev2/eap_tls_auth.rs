@@ -124,7 +124,7 @@ fn full_tunnel_ts() -> Vec<u8> {
 }
 
 /// Human name of an IKEv2 error notify, for diagnostics.
-fn notify_name(t: u16) -> &'static str {
+pub(crate) fn notify_name(t: u16) -> &'static str {
     match t {
         1 => "UNSUPPORTED_CRITICAL_PAYLOAD",
         4 => "INVALID_IKE_SPI",
@@ -135,6 +135,8 @@ fn notify_name(t: u16) -> &'static str {
         24 => "AUTHENTICATION_FAILED",
         34 => "SINGLE_PAIR_REQUIRED",
         35 => "NO_ADDITIONAL_SAS",
+        43 => "TEMPORARY_FAILURE",
+        44 => "CHILD_SA_NOT_FOUND",
         36 => "INTERNAL_ADDRESS_FAILURE",
         37 => "FAILED_CP_REQUIRED",
         38 => "TS_UNACCEPTABLE",
@@ -359,7 +361,11 @@ fn tunnel_config(ps: &Payloads) -> TunnelConfig {
             .map(|a| Ipv4Addr::new(a.value[0], a.value[1], a.value[2], a.value[3]))
             .collect();
     }
+    if let Some(ts) = find(ps, PayloadType::TrafficSelectorInitiator).and_then(|d| TrafficSelectors::parse(d).ok()) {
+        t.child_tsi = ts.selectors;
+    }
     if let Some(ts) = find(ps, PayloadType::TrafficSelectorResponder).and_then(|d| TrafficSelectors::parse(d).ok()) {
+        t.child_tsr = ts.selectors.clone();
         t.remote_ts = ts
             .selectors
             .iter()

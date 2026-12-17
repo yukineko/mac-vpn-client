@@ -101,6 +101,8 @@ typedef struct RykeEapTlsParams {
     uint32_t timeout_ms;          /* per-attempt response timeout; 0 = 3000 */
     uint32_t attempts;            /* attempts per request; 0 = 4 */
     uint32_t flags;               /* RYKE_EAP_* */
+    uint32_t rekey_child_after_s; /* client-initiated CHILD SA rekey after this many seconds; 0 = 3000 (50 min) */
+    uint32_t rekey_ike_after_s;   /* client-initiated IKE SA rekey after this many seconds; 0 = 27000 (7 h 30 min) */
 } RykeEapTlsParams;
 
 /*

@@ -315,6 +315,8 @@ fn c_smoke_matches_rust_layout_and_codes() {
         ("timeout_ms", offset_of!(RykeEapTlsParams, timeout_ms)),
         ("attempts", offset_of!(RykeEapTlsParams, attempts)),
         ("flags", offset_of!(RykeEapTlsParams, flags)),
+        ("rekey_child_after_s", offset_of!(RykeEapTlsParams, rekey_child_after_s)),
+        ("rekey_ike_after_s", offset_of!(RykeEapTlsParams, rekey_ike_after_s)),
     ] {
         assert_eq!(num(&m, &format!("offsetof.RykeEapTlsParams.{f}")), off as i64, "offsetof {f}");
     }

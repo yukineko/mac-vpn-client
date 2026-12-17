@@ -9,9 +9,9 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::io::Write as _;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +30,10 @@ use ryke::{
     LocalSecret, PayloadType, Role, SecurityAssociation, SeedEntropy, SigningKey, TrafficSelector, TrafficSelectors,
 };
 use ryke_eval::ffi::*;
+
+#[path = "ffi_eap_tls/post_auth.rs"]
+mod post_auth;
+use post_auth::{Script, ServerLog};
 
 const SERVER_NAME: &str = "vpn.test.local";
 const UPN: &str = "alice@test.local";
@@ -172,7 +176,7 @@ fn icmp_checksum(d: &[u8]) -> u16 {
 
 /// Run one connection: SA_INIT, EAP-TLS IKE_AUTH, then echo ICMP until the
 /// client deletes the IKE SA. Returns whether the delete arrived.
-fn serve(sock: UdpSocket, expected_upn: &'static str, frag: Option<Frag>) -> bool {
+fn serve(sock: UdpSocket, expected_upn: &'static str, frag: Option<Frag>, script: Script, log: &Mutex<ServerLog>) -> bool {
     let mut buf = vec![0u8; 65535];
     let (n, client) = sock.recv_from(&mut buf).unwrap();
     let local = LocalSecret::generate(&mut SeedEntropy::new(7), 32);
@@ -310,36 +314,8 @@ fn serve(sock: UdpSocket, expected_upn: &'static str, frag: Option<Frag>) -> boo
         send_reply(&sock, client, &sa, mid, &out, frag, &mut sent);
     }
 
-    // ESP: echo ICMP; stop at the client's IKE SA delete.
-    let mut child = ChildSa::derive_cbc_hmac(&sa.keys.sk_d, &sa.ni, &sa.nr, Role::Responder, our_spi, peer_spi);
-    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    loop {
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { return false };
-        let d = &buf[..n];
-        if d[..8] == sa.spi_i.to_be_bytes() {
-            let (mid, ps) = decrypt(&sa, d);
-            let deleted = find(&ps, PayloadType::Delete).is_some();
-            sock.send_to(&reply(&sa, ExchangeType::Informational, mid, &vec![]), client).unwrap();
-            return deleted;
-        }
-        let (mut ip, nh) = child.inbound.open(d).expect("ESP from client");
-        assert_eq!(nh, 4);
-        assert_eq!(ip[9], 1, "ICMP");
-        assert_eq!(ip[12..16], VIP.octets(), "source = assigned virtual IP");
-        // Echo reply: swap addresses, type 0, fix checksums.
-        let (src, dst) = (ip[12..16].to_vec(), ip[16..20].to_vec());
-        ip[12..16].copy_from_slice(&dst);
-        ip[16..20].copy_from_slice(&src);
-        ip[10..12].fill(0);
-        let c = icmp_checksum(&ip[..20]);
-        ip[10..12].copy_from_slice(&c.to_be_bytes());
-        ip[20] = 0;
-        ip[22..24].fill(0);
-        let c = icmp_checksum(&ip[20..]);
-        ip[22..24].copy_from_slice(&c.to_be_bytes());
-        let out = child.outbound.seal(&ip, 4).unwrap();
-        sock.send_to(&out, client).unwrap();
-    }
+    // ESP echo, INFORMATIONAL, CREATE_CHILD_SA; stops at the client's IKE SA delete.
+    post_auth::run(&sock, client, sa, our_spi, peer_spi, script, log)
 }
 
 // ------------------------------------------------------------------ client side
@@ -410,6 +386,8 @@ fn params(server: String, upn: &str, key: Option<Vec<u8>>, chain: Vec<u8>, sign_
         timeout_ms: 2000,
         attempts: 2,
         flags: RYKE_EAP_NO_FORCE_NATT,
+        rekey_child_after_s: 0,
+        rekey_ike_after_s: 0,
     };
     Owned { _strings: vec![server, name, upn], _bufs: vec![ca, chain, key_buf], params: p }
 }
@@ -447,10 +425,21 @@ fn spawn_server(upn: &'static str) -> (String, thread::JoinHandle<bool>) {
 }
 
 fn spawn_server_frag(upn: &'static str, frag: Option<Frag>) -> (String, thread::JoinHandle<bool>) {
+    let (addr, h, _log) = spawn_server_script(upn, frag, Script::Normal);
+    (addr, h)
+}
+
+fn spawn_server_script(
+    upn: &'static str,
+    frag: Option<Frag>,
+    script: Script,
+) -> (String, thread::JoinHandle<bool>, Arc<Mutex<ServerLog>>) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let addr = sock.local_addr().unwrap().to_string();
-    (addr, thread::spawn(move || serve(sock, upn, frag)))
+    let log = Arc::new(Mutex::new(ServerLog::default()));
+    let l2 = log.clone();
+    (addr, thread::spawn(move || serve(sock, upn, frag, script, &l2)), log)
 }
 
 /// 期待: RSA の PKCS#8 鍵で EAP-TLS 接続し、仮想 IP / DNS を受け取り、ESP 越しの ping に応答があり、切断で IKE SA の削除がサーバーに届く
@@ -521,4 +510,168 @@ fn missing_key_and_callback_is_arg_error() {
     let mut info = RykeTunnelInfo::default();
     assert_eq!(unsafe { ryke_vpn_connect_eap_tls(&owned.params, &mut s, &mut info) }, RYKE_ERR_ARG);
     let _ = std::io::stderr().flush();
+}
+
+// ------------------------------------------------------------------ rekey
+
+/// Connect with the PKCS#8 test key; `rekey` sets (child, ike) rekey seconds.
+fn connect_with(addr: String, rekey: (u32, u32)) -> (*mut RykeSession, Owned) {
+    let key = PrivatePkcs8KeyDer::from_pem_file(fixture_path("client.pk8.pem")).unwrap();
+    let mut owned = params(addr, UPN, Some(key.secret_pkcs8_der().to_vec()), fixture("client.der"), ptr::null_mut());
+    owned.params.rekey_child_after_s = rekey.0;
+    owned.params.rekey_ike_after_s = rekey.1;
+    let mut s: *mut RykeSession = ptr::null_mut();
+    let mut info = RykeTunnelInfo::default();
+    let rc = unsafe { ryke_vpn_connect_eap_tls(&owned.params, &mut s, &mut info) };
+    assert_eq!(rc, RYKE_OK, "connect: {}", last_error());
+    (s, owned)
+}
+
+/// Send one echo request and wait for its reply, collecting any other packet that
+/// arrives first (they are returned too).
+fn ping(s: *mut RykeSession) -> Vec<Vec<u8>> {
+    let req = echo_request();
+    assert_eq!(unsafe { ryke_vpn_send(s, req.as_ptr(), req.len()) }, RYKE_OK);
+    let mut others = Vec::new();
+    for _ in 0..20 {
+        let p = recv_one(s, 1000).unwrap_or_else(|rc| panic!("recv rc={rc}: {}", last_error()));
+        if p.len() > 28 && &p[28..] == b"ryke-ffi" && p[20] == 0 {
+            return others;
+        }
+        others.push(p);
+    }
+    panic!("no echo reply");
+}
+
+fn recv_one(s: *mut RykeSession, timeout_ms: u32) -> Result<Vec<u8>, i32> {
+    let mut buf = [0u8; 2048];
+    let mut len = 0usize;
+    let rc = unsafe { ryke_vpn_recv(s, buf.as_mut_ptr(), buf.len(), &mut len, timeout_ms) };
+    if rc == RYKE_OK {
+        Ok(buf[..len].to_vec())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Keep calling `ryke_vpn_recv` for `secs`, as a real caller's receive loop does.
+/// Returns the packets received and the error that ended the loop, if any.
+fn pump(s: *mut RykeSession, secs: f64) -> (Vec<Vec<u8>>, Option<i32>) {
+    let end = std::time::Instant::now() + Duration::from_secs_f64(secs);
+    let mut got = Vec::new();
+    while std::time::Instant::now() < end {
+        match recv_one(s, 200) {
+            Ok(p) => got.push(p),
+            Err(RYKE_ERR_TIMEOUT) => {}
+            Err(rc) => return (got, Some(rc)),
+        }
+    }
+    (got, None)
+}
+
+fn payloads_of(pkts: &[Vec<u8>]) -> Vec<&[u8]> {
+    pkts.iter().map(|p| &p[28..]).collect()
+}
+
+/// 期待: CHILD SA の鍵更新時刻が来たら、呼び出し側が ryke_vpn_recv を回しているだけで鍵更新が走る
+/// (新 SPI で REKEY_SA + 合意済み TS を送る)。鍵更新中に届いた旧 SA・新 SA 両方の ESP を受け取れ、
+/// 旧 CHILD SA の DELETE が送られ、鍵更新後の ping が新 SA で通る
+#[test]
+fn child_sa_is_rekeyed_automatically_inside_recv() {
+    let (addr, server, log) = spawn_server_script(UPN, None, Script::Normal);
+    let (s, _owned) = connect_with(addr, (2, 0));
+    assert!(ping(s).is_empty());
+    let (got, err) = pump(s, 3.0);
+    assert_eq!(err, None, "{}", last_error());
+    assert_eq!(payloads_of(&got), vec![&b"push-old"[..], &b"push-new"[..]], "ESP on the old and on the new SA, in order");
+    // After the rekey the tunnel still works.
+    assert!(ping(s).is_empty());
+    assert_eq!(unsafe { ryke_vpn_disconnect(s) }, RYKE_OK);
+    assert!(server.join().unwrap(), "server saw the IKE SA delete");
+    let l = log.lock().unwrap().clone();
+    assert_eq!((l.child_rekeys, l.ike_rekeys), (1, 0), "{l:?}");
+    // The replaced CHILD SA (the client's first inbound SPI) was deleted.
+    assert_eq!(l.child_delete_spis, vec![l.client_spis[0]], "{l:?}");
+    // The last ping went over the new SA, not the first.
+    assert_ne!(l.esp_spis.first(), l.esp_spis.last(), "{l:?}");
+}
+
+/// 期待: IKE SA の鍵更新時刻が来たら recv の中で鍵更新が走る (新 SPI・MODP-2048 の KE・新鍵)。
+/// 旧 IKE SA は旧鍵で DELETE され、新 IKE SA では Message ID が 0 から始まりサーバーの DPD に新鍵で答え、
+/// 子 SA (ESP) は付け替わらずそのまま通り、切断の DELETE は新 IKE SA で届く
+#[test]
+fn ike_sa_is_rekeyed_automatically_inside_recv() {
+    let (addr, server, log) = spawn_server_script(UPN, None, Script::Normal);
+    let (s, _owned) = connect_with(addr, (0, 2));
+    let esp_before = ping(s);
+    assert!(esp_before.is_empty());
+    let (_, err) = pump(s, 2.8);
+    assert_eq!(err, None, "{}", last_error());
+    assert!(ping(s).is_empty(), "ESP keeps working across the IKE rekey");
+    assert_eq!(unsafe { ryke_vpn_disconnect(s) }, RYKE_OK);
+    assert!(server.join().unwrap(), "server saw the delete of the NEW IKE SA");
+    let l = log.lock().unwrap().clone();
+    assert_eq!(l.ike_rekeys, 1, "{l:?}");
+    assert_eq!(l.child_rekeys, 0);
+    assert_eq!(l.ike_deletes.len(), 2, "old IKE SA deleted, then the new one on disconnect: {l:?}");
+    assert_ne!(l.ike_deletes[0], l.ike_deletes[1]);
+    assert_eq!(l.dpd_answered, 1, "the client answered a DPD under the new IKE SA's keys");
+    assert_eq!(l.esp_spis.first(), l.esp_spis.last(), "the CHILD SA was inherited unchanged: {l:?}");
+}
+
+/// 期待: 両方が近い時刻に来ても (CHILD 1 秒・IKE 3 秒)、IKE 鍵更新の後の CHILD 鍵更新が新 IKE SA の SK_d で行われ成功する
+#[test]
+fn child_rekey_after_ike_rekey_uses_the_new_ike_sa_keys() {
+    let (addr, server, log) = spawn_server_script(UPN, None, Script::Normal);
+    let (s, _owned) = connect_with(addr, (1, 3));
+    let (_, err) = pump(s, 4.8);
+    assert_eq!(err, None, "{}", last_error());
+    let _ = ping(s);
+    assert_eq!(unsafe { ryke_vpn_disconnect(s) }, RYKE_OK);
+    assert!(server.join().unwrap());
+    let l = log.lock().unwrap().clone();
+    assert_eq!(l.ike_rekeys, 1, "{l:?}");
+    assert!(l.child_rekeys_after_ike_rekey >= 1, "a CHILD rekey ran after the IKE rekey: {l:?}");
+    assert!(l.child_rekeys >= 3, "{l:?}");
+}
+
+/// 期待: 鍵更新をサーバーに拒否されたら (NO_PROPOSAL_CHOSEN)、recv が RYKE_ERR_CLOSED を返し、理由が
+/// 「rekey failed」と通知名付きで last_error に出る
+#[test]
+fn rejected_rekey_is_reported_as_closed_with_a_reason() {
+    let (addr, _server, _log) = spawn_server_script(UPN, None, Script::RejectChildRekey);
+    let (s, _owned) = connect_with(addr, (1, 0));
+    let (_, err) = pump(s, 3.0);
+    assert_eq!(err, Some(RYKE_ERR_CLOSED));
+    let e = last_error();
+    assert!(e.contains("rekey failed") && e.contains("NO_PROPOSAL_CHOSEN"), "{e}");
+    unsafe { ryke_vpn_free(s) };
+}
+
+/// 期待: サーバーが IKE SA を DELETE したら、recv が RYKE_ERR_CLOSED を返し、理由に「IKE SA」と経過時間が出る
+#[test]
+fn server_deleting_the_ike_sa_is_reported_with_its_reason() {
+    let (addr, _server, _log) = spawn_server_script(UPN, None, Script::DeleteIkeAfterFirstPing);
+    let (s, _owned) = connect_with(addr, (0, 0));
+    let req = echo_request();
+    assert_eq!(unsafe { ryke_vpn_send(s, req.as_ptr(), req.len()) }, RYKE_OK);
+    let (_, err) = pump(s, 3.0);
+    assert_eq!(err, Some(RYKE_ERR_CLOSED));
+    let e = last_error();
+    assert!(e.contains("deleted the IKE SA") && e.contains("no traffic from the server for"), "{e}");
+    unsafe { ryke_vpn_free(s) };
+}
+
+/// 期待: サーバーが CHILD SA だけを DELETE したら、理由が「CHILD SA」と区別されて出る
+#[test]
+fn server_deleting_only_the_child_sa_is_reported_as_such() {
+    let (addr, _server, _log) = spawn_server_script(UPN, None, Script::DeleteChildAfterFirstPing);
+    let (s, _owned) = connect_with(addr, (0, 0));
+    let req = echo_request();
+    assert_eq!(unsafe { ryke_vpn_send(s, req.as_ptr(), req.len()) }, RYKE_OK);
+    let (_, err) = pump(s, 3.0);
+    assert_eq!(err, Some(RYKE_ERR_CLOSED));
+    let e = last_error();
+    assert!(e.contains("deleted the CHILD SA"), "{e}");
+    unsafe { ryke_vpn_free(s) };
 }

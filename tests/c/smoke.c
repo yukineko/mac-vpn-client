@@ -59,6 +59,8 @@ int main(void) {
     OFF(RykeEapTlsParams, timeout_ms);
     OFF(RykeEapTlsParams, attempts);
     OFF(RykeEapTlsParams, flags);
+    OFF(RykeEapTlsParams, rekey_child_after_s);
+    OFF(RykeEapTlsParams, rekey_ike_after_s);
     {
         RykeSession *es = (RykeSession *)1;
         RykeTunnelInfo ei;

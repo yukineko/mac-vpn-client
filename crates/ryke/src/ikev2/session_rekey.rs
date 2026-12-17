@@ -1,0 +1,264 @@
+//! Client-initiated rekeying of an established EAP-TLS [`Session`]: when a
+//! rekey time has come, [`Session::recv`] runs the `CREATE_CHILD_SA` exchange
+//! itself, so callers need no rekey logic of their own.
+//!
+//! The server does not rekey (`rekey=no`) and deletes its SAs when their
+//! lifetime is up, so a long-lived client has to do it before that.
+//!
+//! CHILD SA rekey: new SA via `CREATE_CHILD_SA`, switch to it, then DELETE the
+//! old one. IKE SA rekey: new IKE SA via `CREATE_CHILD_SA`, switch to it (the
+//! CHILD SAs are inherited, Message IDs restart at 0), then DELETE the old IKE
+//! SA under its own keys. While a rekey waits for a response, the ESP and IKE
+//! datagrams that arrive are not dropped (see [`Session::exchange`]).
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use crate::entropy::Entropy;
+use crate::error::IkeError;
+use crate::esp::ChildSa;
+use crate::ikev2::eap_tls_auth::EapTlsFailure;
+use crate::ikev2::eap_tls_client::{io_fail, CloseReason, Received, Session, NONCE_LEN};
+use crate::ikev2::exchange::CompletedSaInit;
+use crate::ikev2::fragment::{Decrypted, Reassembler};
+use crate::ikev2::informational::build_informational;
+use crate::ikev2::initiator_rekey::{
+    child_rekey_request, finish_ike_rekey, ike_rekey_request, parse_child_rekey_response,
+};
+use crate::ikev2::message::{IkeHeader, PayloadType};
+use crate::ikev2::natt::{unwrap_ike_4500, wrap_ike_4500};
+use crate::ikev2::payload::Delete;
+use crate::role::Role;
+
+/// How long the inbound side of a replaced CHILD SA keeps accepting packets
+/// after the server has acknowledged its DELETE (reordered or in-flight ESP).
+const RETIRED_CHILD_GRACE: Duration = Duration::from_secs(5);
+
+/// Why a rekey exchange did not complete.
+pub(crate) enum Abort {
+    /// The server deleted the session while we were waiting.
+    Closed(CloseReason),
+    /// The exchange failed (no response, rejected, bad response).
+    Failed(String),
+}
+
+impl From<EapTlsFailure> for Abort {
+    fn from(e: EapTlsFailure) -> Self {
+        Abort::Failed(e.0)
+    }
+}
+
+impl From<IkeError> for Abort {
+    fn from(e: IkeError) -> Self {
+        Abort::Failed(e.to_string())
+    }
+}
+
+/// `now + d`, saturating far in the future instead of overflowing.
+fn after(d: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(d).unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
+}
+
+impl Session {
+    /// Run the CHILD SA / IKE SA rekey whose time has come. `Some` means the
+    /// session is over (the reason says why).
+    pub(crate) fn run_due_rekeys(&mut self, entropy: &mut impl Entropy) -> Option<CloseReason> {
+        let into_reason = |a: Abort, what: &str| match a {
+            Abort::Closed(r) => r,
+            Abort::Failed(why) => CloseReason::RekeyFailed(format!("{what}: {why}")),
+        };
+        if Instant::now() >= self.child_rekey_at {
+            if let Err(a) = self.rekey_child(entropy) {
+                return Some(into_reason(a, "CHILD SA"));
+            }
+        }
+        if Instant::now() >= self.ike_rekey_at {
+            if let Err(a) = self.rekey_ike(entropy) {
+                return Some(into_reason(a, "IKE SA"));
+            }
+        }
+        None
+    }
+
+    /// Set the socket's read timeout to the caller's, shortened so that a wait
+    /// never runs past the next rekey time.
+    pub(crate) fn apply_read_timeout(&self) -> Result<(), EapTlsFailure> {
+        let until_rekey = self.child_rekey_at.min(self.ike_rekey_at).saturating_duration_since(Instant::now());
+        let wait = self.read_timeout.map_or(until_rekey, |t| t.min(until_rekey));
+        // A zero timeout means "no timeout" to the socket; 1 ms is the shortest poll.
+        self.socket.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).map_err(io_fail)
+    }
+
+    fn take_req_id(&mut self) -> u32 {
+        let id = self.next_req_id;
+        self.next_req_id += 1;
+        id
+    }
+
+    /// A random SPI that is non-zero, outside 1..255 and not `not`.
+    fn fresh_spi(entropy: &mut impl Entropy, not: u32) -> u32 {
+        loop {
+            let mut b = [0u8; 4];
+            entropy.fill(&mut b);
+            let spi = u32::from_be_bytes(b) | 0x0100_0000;
+            if spi != not {
+                return spi;
+            }
+        }
+    }
+
+    /// Rekey the CHILD SA and delete the old one.
+    pub(crate) fn rekey_child(&mut self, entropy: &mut impl Entropy) -> Result<(), Abort> {
+        if self.tunnel.child_tsi.is_empty() || self.tunnel.child_tsr.is_empty() {
+            return Err(Abort::Failed("IKE_AUTH agreed no traffic selectors to rekey with".into()));
+        }
+        let sa = self.sa.clone();
+        let (old_local, new_local) = (self.local_spi, Self::fresh_spi(entropy, self.local_spi));
+        let mut ni = vec![0u8; NONCE_LEN];
+        entropy.fill(&mut ni);
+        let mut iv = [0u8; 8];
+        entropy.fill(&mut iv);
+        let id = self.take_req_id();
+        let (tsi, tsr) = (self.tunnel.child_tsi.clone(), self.tunnel.child_tsr.clone());
+        let req = child_rekey_request(&sa, id, old_local, new_local, &ni, &tsi, &tsr, &iv)?;
+        let resp = self.exchange(&sa, &req, id, entropy)?;
+        let got = parse_child_rekey_response(resp.first, &resp.inner, &tsi, &tsr)?;
+
+        let new_child = if sa.suite.integ_id.is_some() {
+            ChildSa::derive_cbc_hmac(&sa.keys.sk_d, &ni, &got.nr, Role::Initiator, new_local, got.peer_spi)
+        } else {
+            ChildSa::derive(&sa.keys.sk_d, &ni, &got.nr, Role::Initiator, new_local, got.peer_spi)
+        };
+        // Switch outbound traffic now; keep accepting the old SA's inbound while we
+        // delete it and for a moment afterwards.
+        let old_child = std::mem::replace(&mut self.child, new_child);
+        self.local_spi = new_local;
+        self.peer_spi = got.peer_spi;
+        self.retired.push((old_child, after(self.timeout * self.attempts.max(1) + RETIRED_CHILD_GRACE)));
+        self.child_rekey_at = after(self.rekey_child_after);
+
+        entropy.fill(&mut iv);
+        let del_id = self.take_req_id();
+        let del = build_informational(&sa, del_id, false, &[(PayloadType::Delete, Delete::esp(vec![old_local]).to_bytes())], &iv)?;
+        match self.exchange(&sa, &del, del_id, entropy) {
+            Ok(_) => {}
+            Err(Abort::Closed(r)) => return Err(Abort::Closed(r)),
+            // The new SA is up; an old one the server never deleted just expires.
+            Err(Abort::Failed(_)) => {}
+        }
+        if let Some(r) = self.retired.iter_mut().find(|(c, _)| c.inbound.spi() == old_local) {
+            r.1 = after(RETIRED_CHILD_GRACE);
+        }
+        Ok(())
+    }
+
+    /// Rekey the IKE SA and delete the old one.
+    pub(crate) fn rekey_ike(&mut self, entropy: &mut impl Entropy) -> Result<(), Abort> {
+        let old = self.sa.clone();
+        let mut new_spi_i = entropy.next_u64();
+        if new_spi_i == 0 {
+            new_spi_i = 1;
+        }
+        let dh_private = entropy.next_array32();
+        let mut ni = vec![0u8; NONCE_LEN];
+        entropy.fill(&mut ni);
+        let mut iv = [0u8; 8];
+        entropy.fill(&mut iv);
+        let id = self.take_req_id();
+        let req = ike_rekey_request(&old, id, new_spi_i, &dh_private, &ni, &iv)?;
+        let resp = self.exchange(&old, &req, id, entropy)?;
+        let new_sa = finish_ike_rekey(&old, new_spi_i, &dh_private, &ni, resp.first, &resp.inner)?;
+
+        // The new IKE SA takes over (its Message IDs start at 0; the CHILD SAs are
+        // inherited unchanged); the old one is deleted under its own keys and IDs.
+        let old_next_id = self.next_req_id;
+        self.sa = new_sa;
+        self.next_req_id = 0;
+        self.reasm = Reassembler::new();
+        self.ike_rekey_at = after(self.rekey_ike_after);
+
+        entropy.fill(&mut iv);
+        let del = build_informational(&old, old_next_id, false, &[(PayloadType::Delete, Delete::ike_sa().to_bytes())], &iv)?;
+        match self.exchange(&old, &del, old_next_id, entropy) {
+            Ok(_) | Err(Abort::Failed(_)) => Ok(()), // the new IKE SA is up either way
+            Err(Abort::Closed(r)) => Err(Abort::Closed(r)),
+        }
+    }
+
+    /// Send `msg` (Message ID `msg_id`, protected by `exch_sa`) and wait for its
+    /// response, retransmitting on timeout.
+    ///
+    /// Datagrams that arrive meanwhile are not lost: ESP goes through
+    /// [`Session::open_esp`] and is queued for `recv`; the server's own IKE
+    /// requests (DPD, DELETE) are handled as usual under the current IKE SA.
+    /// `exch_sa` differs from the current IKE SA only while the old IKE SA is
+    /// being deleted.
+    pub(crate) fn exchange(
+        &mut self,
+        exch_sa: &CompletedSaInit,
+        msg: &[u8],
+        msg_id: u32,
+        entropy: &mut impl Entropy,
+    ) -> Result<Decrypted, Abort> {
+        let wire = if self.natt { wrap_ike_4500(msg) } else { msg.to_vec() };
+        let mut reasm = Reassembler::new();
+        let mut buf = vec![0u8; 65535];
+        let mut last_err: Option<IkeError> = None;
+        let attempts = self.attempts.max(1);
+        for _ in 0..attempts {
+            self.socket.send_to(&wire, self.peer).map_err(|e| Abort::Failed(io_fail(e).0))?;
+            let deadline = Instant::now() + self.timeout;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                self.socket.set_read_timeout(Some(left)).map_err(|e| Abort::Failed(io_fail(e).0))?;
+                let (n, from) = match self.socket.recv_from(&mut buf) {
+                    Ok(x) => x,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+                    Err(e) => return Err(Abort::Failed(io_fail(e).0)),
+                };
+                if from.ip() != self.peer.ip() {
+                    continue;
+                }
+                let d = &buf[..n];
+                let ike = if self.natt {
+                    if d == [0xFF] {
+                        continue;
+                    }
+                    unwrap_ike_4500(d)
+                } else if d.len() >= IkeHeader::LEN
+                    && (d[..8] == self.sa.spi_i.to_be_bytes() || d[..8] == exch_sa.spi_i.to_be_bytes())
+                {
+                    Some(d)
+                } else {
+                    None
+                };
+                let Some(ike) = ike else {
+                    if let Some(p) = self.open_esp(d) {
+                        self.pending.push_back(p);
+                    }
+                    continue;
+                };
+                let Ok(h) = IkeHeader::parse(ike) else { continue };
+                if h.flags.response {
+                    if h.initiator_spi == exch_sa.spi_i && h.message_id == msg_id {
+                        match reasm.feed(ike, exch_sa.peer_sk()) {
+                            Ok(Some(done)) => return Ok(done),
+                            Ok(None) => {}
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                } else if let Ok(Received::Closed(why)) = self.handle_ike(ike, entropy) {
+                    return Err(Abort::Closed(why));
+                }
+            }
+        }
+        Err(Abort::Failed(match last_err {
+            Some(e) => format!("no valid response after {attempts} attempts (last error: {e})"),
+            None => format!("no response after {attempts} attempts of {}s", self.timeout.as_secs_f32()),
+        }))
+    }
+}
