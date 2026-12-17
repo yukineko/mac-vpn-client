@@ -386,6 +386,9 @@ pub fn validate_chain(
 /// (pinned exactly in `trusted`, or chain to one of the trusted anchors through
 /// `intermediates`), be within validity, vouch for `expected_dns` if given, and
 /// carry a signature over `signed_octets` that verifies under its key.
+///
+/// A failed check is [`IkeError::AuthFailed`]; [`verify_cert_auth_detailed`]
+/// says which check failed.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_cert_auth(
     leaf_der: &[u8],
@@ -396,30 +399,74 @@ pub fn verify_cert_auth(
     auth_data: &[u8],
     signed_octets: &[u8],
 ) -> Result<(), IkeError> {
-    // Each failure gets its own message: all of them used to read "AUTH payload failed".
+    verify_cert_auth_detailed(leaf_der, intermediates, trusted, expected_dns, now_unix, auth_data, signed_octets)
+        .map_err(IkeError::from)
+}
+
+/// Why [`verify_cert_auth_detailed`] rejected a peer certificate / AUTH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertAuthError {
+    /// One of the checks failed; the text says which. Maps to
+    /// [`IkeError::AuthFailed`].
+    Rejected(&'static str),
+    /// Anything else (malformed DER, unsupported key, ...), unchanged.
+    Other(IkeError),
+}
+
+impl From<CertAuthError> for IkeError {
+    fn from(e: CertAuthError) -> Self {
+        match e {
+            CertAuthError::Rejected(_) => IkeError::AuthFailed,
+            CertAuthError::Other(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for CertAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CertAuthError::Rejected(why) => f.write_str(why),
+            CertAuthError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// [`verify_cert_auth`], but a failed check says which one failed.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_cert_auth_detailed(
+    leaf_der: &[u8],
+    intermediates: &[Vec<u8>],
+    trusted: &[Vec<u8>],
+    expected_dns: Option<&str>,
+    now_unix: u64,
+    auth_data: &[u8],
+    signed_octets: &[u8],
+) -> Result<(), CertAuthError> {
+    let reject = |why: &'static str| {
+        move |e: IkeError| match e {
+            IkeError::AuthFailed => CertAuthError::Rejected(why),
+            other => CertAuthError::Other(other),
+        }
+    };
     // Trust: exact pin, or a validated path to an anchor.
     if trusted.iter().any(|t| t.as_slice() == leaf_der) {
-        within_validity(leaf_der, now_unix)
-            .map_err(|_| IkeError::Crypto("peer certificate is outside its validity period"))?;
+        within_validity(leaf_der, now_unix).map_err(reject("peer certificate is outside its validity period"))?;
     } else {
-        validate_chain(leaf_der, intermediates, trusted, now_unix).map_err(|e| match e {
-            IkeError::AuthFailed => IkeError::Crypto(
-                "peer certificate chain does not validate to a trusted CA (issuer / signature / validity / basicConstraints)",
-            ),
-            other => other,
-        })?;
+        validate_chain(leaf_der, intermediates, trusted, now_unix).map_err(reject(
+            "peer certificate chain does not validate to a trusted CA (issuer / signature / validity / basicConstraints)",
+        ))?;
     }
     // Identity binding.
     if let Some(name) = expected_dns {
         if !matches!(cert_has_dns_name(leaf_der, name), Ok(true)) {
-            return Err(IkeError::Crypto("peer certificate does not carry the expected DNS name (SAN)"));
+            return Err(CertAuthError::Rejected("peer certificate does not carry the expected DNS name (SAN)"));
         }
     }
     // The AUTH signature must verify under the leaf's key.
-    VerifyingKey::from_cert_der(leaf_der)?.verify_auth_data(auth_data, signed_octets).map_err(|e| match e {
-        IkeError::AuthFailed => IkeError::Crypto("AUTH signature does not verify under the peer certificate key"),
-        other => other,
-    })
+    VerifyingKey::from_cert_der(leaf_der)
+        .map_err(CertAuthError::Other)?
+        .verify_auth_data(auth_data, signed_octets)
+        .map_err(reject("AUTH signature does not verify under the peer certificate key"))
 }
 
 /// The SHA-1 of a certificate's DER `SubjectPublicKeyInfo` — the trust-anchor
@@ -578,17 +625,42 @@ mod tests {
         let good = ecdsa_leaf_signer().sign_auth_data(octets).unwrap();
         let anchors = [CA_CERT_DER.to_vec()];
         let name = Some("vpn.example.com");
-        let text = |r: Result<(), IkeError>| r.unwrap_err().to_string();
+        let text = |r: Result<(), CertAuthError>| match r.unwrap_err() {
+            CertAuthError::Rejected(why) => why.to_string(),
+            other => panic!("expected Rejected, got {other:?}"),
+        };
 
-        verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, now, &good, octets).unwrap();
+        verify_cert_auth_detailed(LEAF_CERT_DER, &[], &anchors, name, now, &good, octets).unwrap();
 
-        let chain = text(verify_cert_auth(LEAF_CERT_DER, &[], &[crate::test_certs::CHAIN_ROOT_DER.to_vec()], name, now, &good, octets));
+        let chain = text(verify_cert_auth_detailed(LEAF_CERT_DER, &[], &[crate::test_certs::CHAIN_ROOT_DER.to_vec()], name, now, &good, octets));
         assert!(chain.contains("certificate chain"), "{chain}");
-        let dns = text(verify_cert_auth(LEAF_CERT_DER, &[], &anchors, Some("evil.example.com"), now, &good, octets));
+        let dns = text(verify_cert_auth_detailed(LEAF_CERT_DER, &[], &anchors, Some("evil.example.com"), now, &good, octets));
         assert!(dns.contains("DNS name"), "{dns}");
-        let sig = text(verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, now, &good, b"other octets"));
+        let sig = text(verify_cert_auth_detailed(LEAF_CERT_DER, &[], &anchors, name, now, &good, b"other octets"));
         assert!(sig.contains("AUTH signature"), "{sig}");
-        let validity = text(verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, nb - 1, &good, octets));
+        let validity = text(verify_cert_auth_detailed(LEAF_CERT_DER, &[], &anchors, name, nb - 1, &good, octets));
         assert!(validity.contains("validity") || validity.contains("certificate chain"), "{validity}");
+    }
+
+    /// The plain check keeps reporting every failed check as `AuthFailed`
+    /// (callers match on it); only the detailed variant carries the reason.
+    #[test]
+    fn verify_cert_auth_failures_stay_auth_failed() {
+        let (nb, _na) = cert_validity(LEAF_CERT_DER).unwrap();
+        let now = nb + 1;
+        let octets = b"signed octets";
+        let good = ecdsa_leaf_signer().sign_auth_data(octets).unwrap();
+        let anchors = [CA_CERT_DER.to_vec()];
+        let name = Some("vpn.example.com");
+        let other_root = [crate::test_certs::CHAIN_ROOT_DER.to_vec()];
+        for r in [
+            verify_cert_auth(LEAF_CERT_DER, &[], &other_root, name, now, &good, octets),
+            verify_cert_auth(LEAF_CERT_DER, &[], &anchors, Some("evil.example.com"), now, &good, octets),
+            verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, now, &good, b"other octets"),
+            verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, nb - 1, &good, octets),
+            verify_cert_auth(LEAF_CERT_DER, &[], &[LEAF_CERT_DER.to_vec()], name, nb - 1, &good, octets),
+        ] {
+            assert_eq!(r, Err(IkeError::AuthFailed));
+        }
     }
 }
