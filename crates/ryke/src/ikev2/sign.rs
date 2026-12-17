@@ -396,20 +396,30 @@ pub fn verify_cert_auth(
     auth_data: &[u8],
     signed_octets: &[u8],
 ) -> Result<(), IkeError> {
+    // Each failure gets its own message: all of them used to read "AUTH payload failed".
     // Trust: exact pin, or a validated path to an anchor.
     if trusted.iter().any(|t| t.as_slice() == leaf_der) {
-        within_validity(leaf_der, now_unix)?;
+        within_validity(leaf_der, now_unix)
+            .map_err(|_| IkeError::Crypto("peer certificate is outside its validity period"))?;
     } else {
-        validate_chain(leaf_der, intermediates, trusted, now_unix)?;
+        validate_chain(leaf_der, intermediates, trusted, now_unix).map_err(|e| match e {
+            IkeError::AuthFailed => IkeError::Crypto(
+                "peer certificate chain does not validate to a trusted CA (issuer / signature / validity / basicConstraints)",
+            ),
+            other => other,
+        })?;
     }
     // Identity binding.
     if let Some(name) = expected_dns {
         if !matches!(cert_has_dns_name(leaf_der, name), Ok(true)) {
-            return Err(IkeError::AuthFailed);
+            return Err(IkeError::Crypto("peer certificate does not carry the expected DNS name (SAN)"));
         }
     }
     // The AUTH signature must verify under the leaf's key.
-    VerifyingKey::from_cert_der(leaf_der)?.verify_auth_data(auth_data, signed_octets)
+    VerifyingKey::from_cert_der(leaf_der)?.verify_auth_data(auth_data, signed_octets).map_err(|e| match e {
+        IkeError::AuthFailed => IkeError::Crypto("AUTH signature does not verify under the peer certificate key"),
+        other => other,
+    })
 }
 
 /// The SHA-1 of a certificate's DER `SubjectPublicKeyInfo` — the trust-anchor
@@ -556,5 +566,29 @@ mod tests {
         assert!(!cert_has_dns_name(LEAF_CERT_DER, "example.com").unwrap()); // no suffix match
         // The CA fixture has no SAN.
         assert!(!cert_has_dns_name(CA_CERT_DER, "vpn.example.com").unwrap());
+    }
+
+    /// Each way a server's certificate/AUTH can be rejected reads differently,
+    /// so a failed connect says which check failed.
+    #[test]
+    fn verify_cert_auth_failures_are_distinguishable() {
+        let (nb, _na) = cert_validity(LEAF_CERT_DER).unwrap();
+        let now = nb + 1;
+        let octets = b"signed octets";
+        let good = ecdsa_leaf_signer().sign_auth_data(octets).unwrap();
+        let anchors = [CA_CERT_DER.to_vec()];
+        let name = Some("vpn.example.com");
+        let text = |r: Result<(), IkeError>| r.unwrap_err().to_string();
+
+        verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, now, &good, octets).unwrap();
+
+        let chain = text(verify_cert_auth(LEAF_CERT_DER, &[], &[crate::test_certs::CHAIN_ROOT_DER.to_vec()], name, now, &good, octets));
+        assert!(chain.contains("certificate chain"), "{chain}");
+        let dns = text(verify_cert_auth(LEAF_CERT_DER, &[], &anchors, Some("evil.example.com"), now, &good, octets));
+        assert!(dns.contains("DNS name"), "{dns}");
+        let sig = text(verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, now, &good, b"other octets"));
+        assert!(sig.contains("AUTH signature"), "{sig}");
+        let validity = text(verify_cert_auth(LEAF_CERT_DER, &[], &anchors, name, nb - 1, &good, octets));
+        assert!(validity.contains("validity") || validity.contains("certificate chain"), "{validity}");
     }
 }
