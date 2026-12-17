@@ -35,6 +35,7 @@ use crate::ikev2::payload::{
     ConfigAttr, Configuration, Identification, Notify, Proposal, SecurityAssociation, TrafficSelector, TrafficSelectors,
     Transform,
 };
+use crate::ikev2::fragment::Decrypted;
 use crate::ikev2::sk::{build_encrypted, open_encrypted};
 
 /// Everything the EAP-TLS initiator needs besides the completed `IKE_SA_INIT`.
@@ -241,8 +242,19 @@ impl EapTlsInitiator {
             return fail("unexpected message (not an IKE_AUTH response)");
         }
         let (first, inner) = open_encrypted(message, self.sa.peer_sk())?;
+        self.handle_decrypted(&Decrypted { header: hdr, first, inner }, entropy)
+    }
+
+    /// Feed one responder `IKE_AUTH` message that has already been decrypted —
+    /// e.g. reassembled from `SKF` fragments by [`crate::ikev2::fragment::Reassembler`].
+    pub fn handle_decrypted(&mut self, msg: &Decrypted, entropy: &mut impl Entropy) -> Result<EapTlsEvent, EapTlsFailure> {
+        let hdr = msg.header;
+        if !hdr.flags.response || hdr.exchange_type != ExchangeType::IkeAuth {
+            return fail("unexpected message (not an IKE_AUTH response)");
+        }
+        let (first, inner) = (msg.first, &msg.inner);
         let mut ps: Payloads = Vec::new();
-        for p in payloads(first, &inner) {
+        for p in payloads(first, inner) {
             let p = p?;
             ps.push((p.payload_type, p.data.to_vec()));
         }

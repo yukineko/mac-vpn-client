@@ -150,6 +150,6 @@ Linux 上で作った macOS 版は strip しておらず、Mac 上でのリン�
 
 ## 未対応・制限
 
-- IKE メッセージの分割(RFC 7383)。クライアントは分割非対応を通知するので、サーバーは分割せずに送ってくる
+- IKE メッセージの分割(RFC 7383)は**受信側だけ**対応(AES-CBC + HMAC-SHA2、GCM とも)。`IKE_SA_INIT` で N(IKEV2_FRAGMENTATION_SUPPORTED) を送り、サーバーが SKF に分割した IKE_AUTH の各応答・INFORMATIONAL を、順不同・重複を許して 1 断片ずつ ICV 検証しながら集めて再構成する。欠けたときは要求の再送でサーバーに全断片を再送させる。クライアントが送る側の分割は未実装(EAP-TLS の応答は 1000 バイト区切りで小さい)
 - CREATE_CHILD_SA による rekey の CBC 対応(サーバーが `rekey=no` なら影響なし)
 - サーバー証明書の失効確認(CRL / OCSP)はクライアント側では行わない

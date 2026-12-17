@@ -52,8 +52,13 @@ pub fn dpd_request(sa: &CompletedSaInit, message_id: u32, iv: &[u8; 8]) -> Resul
 /// `(type, body)` pairs. An empty result is a DPD liveness probe/ack.
 pub fn open_informational(sa: &CompletedSaInit, message: &[u8]) -> Result<Vec<(PayloadType, Vec<u8>)>, IkeError> {
     let (first, inner) = open_encrypted(message, sa.peer_sk())?;
+    inner_payloads(first, &inner)
+}
+
+/// Split a decrypted inner payload chain into `(type, body)` pairs.
+pub fn inner_payloads(first: PayloadType, inner: &[u8]) -> Result<Vec<(PayloadType, Vec<u8>)>, IkeError> {
     let mut out = Vec::new();
-    for payload in payloads(first, &inner) {
+    for payload in payloads(first, inner) {
         let payload = payload?;
         out.push((payload.payload_type, payload.data.to_vec()));
     }

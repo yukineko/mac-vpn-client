@@ -18,6 +18,8 @@ use std::time::Duration;
 use ryke::ikev2::eap::EapPacket;
 use ryke::ikev2::eap_tls::{parse_method_data, EAP_TYPE_TLS};
 use ryke::ikev2::eap_tls_auth::esp_offer_cbc;
+use ryke::ikev2::fragment::build_fragments;
+use ryke::ikev2::payload::{notify_type, Notify};
 use ryke::ikev2::message::{encode_payload_chain, first_payload_type, payloads};
 use ryke::rustls;
 use ryke::rustls::pki_types::pem::PemObject;
@@ -56,8 +58,8 @@ fn find(ps: &Payloads, t: PayloadType) -> Option<&[u8]> {
     ps.iter().find(|(x, _)| *x == t).map(|(_, d)| d.as_slice())
 }
 
-fn reply(sa: &CompletedSaInit, exchange: ExchangeType, mid: u32, inner: &Payloads) -> Vec<u8> {
-    let header = IkeHeader {
+fn resp_header(sa: &CompletedSaInit, exchange: ExchangeType, mid: u32) -> IkeHeader {
+    IkeHeader {
         initiator_spi: sa.spi_i,
         responder_spi: sa.spi_r,
         next_payload: PayloadType::NoNext,
@@ -67,8 +69,59 @@ fn reply(sa: &CompletedSaInit, exchange: ExchangeType, mid: u32, inner: &Payload
         flags: Flags { initiator: false, version: false, response: true },
         message_id: mid,
         length: 0,
-    };
+    }
+}
+
+fn reply(sa: &CompletedSaInit, exchange: ExchangeType, mid: u32, inner: &Payloads) -> Vec<u8> {
+    let header = resp_header(sa, exchange, mid);
     build_encrypted(header, first_payload_type(inner), &encode_payload_chain(inner), sa.our_sk(), &[9u8; 8]).unwrap()
+}
+
+/// How the responder splits its IKE_AUTH responses into SKF fragments (RFC 7383).
+#[derive(Clone, Copy)]
+struct Frag {
+    /// Plaintext bytes per fragment.
+    size: usize,
+    /// Lose fragment #2 of the first transmission of the first response, so the
+    /// client has to retransmit its request to complete the message.
+    drop_once: bool,
+}
+
+/// Remembers the last response so a retransmitted request gets the whole set again.
+#[derive(Default)]
+struct Sent {
+    last: Option<(u32, Vec<Vec<u8>>)>,
+    dropped: bool,
+}
+
+fn send_reply(sock: &UdpSocket, client: std::net::SocketAddr, sa: &CompletedSaInit, mid: u32, inner: &Payloads, frag: Option<Frag>, sent: &mut Sent) {
+    let Some(f) = frag else {
+        sock.send_to(&reply(sa, ExchangeType::IkeAuth, mid, inner), client).unwrap();
+        return;
+    };
+    let header = resp_header(sa, ExchangeType::IkeAuth, mid);
+    let msgs = build_fragments(&header, first_payload_type(inner), &encode_payload_chain(inner), sa.our_sk(), 1000 * mid as u64, f.size).unwrap();
+    assert!(mid != 1 || msgs.len() > 1, "the cert-carrying first response must really be fragmented");
+    // First transmission: reverse order, one duplicate, optionally one lost.
+    let mut order: Vec<usize> = (0..msgs.len()).rev().collect();
+    order.insert(1, order[0]);
+    for i in order {
+        if f.drop_once && !sent.dropped && mid == 1 && i == 1 {
+            sent.dropped = true;
+            continue;
+        }
+        sock.send_to(&msgs[i], client).unwrap();
+    }
+    sent.last = Some((mid, msgs));
+}
+
+fn sa_init_offers_fragmentation(request: &[u8]) -> bool {
+    let h = IkeHeader::parse(request).unwrap();
+    payloads(h.next_payload, &request[IkeHeader::LEN..]).any(|p| {
+        let p = p.unwrap();
+        p.payload_type == PayloadType::Notify
+            && Notify::parse(p.data).map(|n| n.notify_type == notify_type::IKEV2_FRAGMENTATION_SUPPORTED).unwrap_or(false)
+    })
 }
 
 fn eap(code: u8, id: u8, data: Vec<u8>) -> (PayloadType, Vec<u8>) {
@@ -119,12 +172,13 @@ fn icmp_checksum(d: &[u8]) -> u16 {
 
 /// Run one connection: SA_INIT, EAP-TLS IKE_AUTH, then echo ICMP until the
 /// client deletes the IKE SA. Returns whether the delete arrived.
-fn serve(sock: UdpSocket, expected_upn: &'static str) -> bool {
+fn serve(sock: UdpSocket, expected_upn: &'static str, frag: Option<Frag>) -> bool {
     let mut buf = vec![0u8; 65535];
     let (n, client) = sock.recv_from(&mut buf).unwrap();
     let local = LocalSecret::generate(&mut SeedEntropy::new(7), 32);
     let (resp, sa) = responder_respond(&buf[..n], &local).unwrap();
     assert!(sa.suite.integ_id.is_some(), "client must negotiate AES-CBC + HMAC");
+    assert!(sa_init_offers_fragmentation(&buf[..n]), "IKE_SA_INIT must carry N(IKEV2_FRAGMENTATION_SUPPORTED)");
     sock.send_to(&resp, client).unwrap();
 
     let rsa_key = {
@@ -139,6 +193,7 @@ fn serve(sock: UdpSocket, expected_upn: &'static str) -> bool {
     let our_spi = 0x0bad_cafe_u32;
     let mut tls = tls_server();
     let (mut tx, mut tx_off, mut rx) = (Vec::<u8>::new(), 0usize, Vec::<u8>::new());
+    let mut sent = Sent::default();
     let mut eap_id = 1u8;
     let mut msk = [0u8; 64];
 
@@ -146,6 +201,14 @@ fn serve(sock: UdpSocket, expected_upn: &'static str) -> bool {
     loop {
         let (n, _) = sock.recv_from(&mut buf).unwrap();
         let (mid, ps) = decrypt(&sa, &buf[..n]);
+        if let Some((m, msgs)) = &sent.last {
+            if *m == mid {
+                for f in msgs {
+                    sock.send_to(f, client).unwrap();
+                }
+                continue;
+            }
+        }
         let out: Payloads = if let Some(i) = find(&ps, PayloadType::IdInitiator) {
             idi = i.to_vec();
             let sai2 = SecurityAssociation::parse(find(&ps, PayloadType::SecurityAssociation).unwrap()).unwrap();
@@ -235,16 +298,16 @@ fn serve(sock: UdpSocket, expected_upn: &'static str) -> bool {
                 (PayloadType::TrafficSelectorInitiator, TrafficSelectors { selectors: vec![TrafficSelector::ipv4_host(VIP)] }.to_bytes()),
                 (PayloadType::TrafficSelectorResponder, TrafficSelectors { selectors: vec![TrafficSelector::ipv4_any()] }.to_bytes()),
             ];
-            sock.send_to(&reply(&sa, ExchangeType::IkeAuth, mid, &out), client).unwrap();
+            send_reply(&sock, client, &sa, mid, &out, frag, &mut sent);
             break;
         } else {
             panic!("unexpected IKE_AUTH request");
         };
         if out.iter().any(|(t, d)| *t == PayloadType::Eap && d[0] == 4) {
-            sock.send_to(&reply(&sa, ExchangeType::IkeAuth, mid, &out), client).unwrap();
+            send_reply(&sock, client, &sa, mid, &out, frag, &mut sent);
             return false;
         }
-        sock.send_to(&reply(&sa, ExchangeType::IkeAuth, mid, &out), client).unwrap();
+        send_reply(&sock, client, &sa, mid, &out, frag, &mut sent);
     }
 
     // ESP: echo ICMP; stop at the client's IKE SA delete.
@@ -380,16 +443,40 @@ fn run_tunnel(owned: &Owned) {
 }
 
 fn spawn_server(upn: &'static str) -> (String, thread::JoinHandle<bool>) {
+    spawn_server_frag(upn, None)
+}
+
+fn spawn_server_frag(upn: &'static str, frag: Option<Frag>) -> (String, thread::JoinHandle<bool>) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let addr = sock.local_addr().unwrap().to_string();
-    (addr, thread::spawn(move || serve(sock, upn)))
+    (addr, thread::spawn(move || serve(sock, upn, frag)))
 }
 
 /// 期待: RSA の PKCS#8 鍵で EAP-TLS 接続し、仮想 IP / DNS を受け取り、ESP 越しの ping に応答があり、切断で IKE SA の削除がサーバーに届く
 #[test]
 fn eap_tls_with_pkcs8_key_connects_pings_and_disconnects() {
     let (addr, server) = spawn_server(UPN);
+    let key = PrivatePkcs8KeyDer::from_pem_file(fixture_path("client.pk8.pem")).unwrap();
+    let owned = params(addr, UPN, Some(key.secret_pkcs8_der().to_vec()), fixture("client.der"), ptr::null_mut());
+    run_tunnel(&owned);
+    assert!(server.join().unwrap(), "server saw the IKE SA delete");
+}
+
+/// 期待: サーバーが IKE_AUTH の各応答 (EAP の往復すべてと最後の AUTH 応答) を SKF (CBC) に分割し、順不同・重複で送っても接続できる
+#[test]
+fn eap_tls_connects_when_server_fragments_every_ike_auth_response() {
+    let (addr, server) = spawn_server_frag(UPN, Some(Frag { size: 150, drop_once: false }));
+    let key = PrivatePkcs8KeyDer::from_pem_file(fixture_path("client.pk8.pem")).unwrap();
+    let owned = params(addr, UPN, Some(key.secret_pkcs8_der().to_vec()), fixture("client.der"), ptr::null_mut());
+    run_tunnel(&owned);
+    assert!(server.join().unwrap(), "server saw the IKE SA delete");
+}
+
+/// 期待: 断片が 1 つ欠けても、クライアントが要求を再送し、サーバーが全断片を再送すれば接続できる
+#[test]
+fn eap_tls_recovers_a_lost_fragment_by_retransmitting_the_request() {
+    let (addr, server) = spawn_server_frag(UPN, Some(Frag { size: 150, drop_once: true }));
     let key = PrivatePkcs8KeyDer::from_pem_file(fixture_path("client.pk8.pem")).unwrap();
     let owned = params(addr, UPN, Some(key.secret_pkcs8_der().to_vec()), fixture("client.der"), ptr::null_mut());
     run_tunnel(&owned);

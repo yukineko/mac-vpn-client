@@ -8,11 +8,13 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::entropy::Entropy;
+use crate::error::IkeError;
 use crate::esp::ChildSa;
 use crate::ikev2::eap_tls_auth::{EapTlsConfig, EapTlsEvent, EapTlsFailure, EapTlsInitiator};
 use crate::ikev2::exchange::{initiator_complete, initiator_request_with_notifies, CompletedSaInit, LocalSecret};
+use crate::ikev2::fragment::Reassembler;
 use crate::ikev2::ike_auth::TunnelConfig;
-use crate::ikev2::informational::{build_informational, open_informational};
+use crate::ikev2::informational::{build_informational, inner_payloads};
 use crate::ikev2::message::{payloads, ExchangeType, IkeHeader, PayloadType};
 use crate::ikev2::natt::{self, unwrap_ike_4500, wrap_ike_4500};
 use crate::ikev2::payload::{notify_type, Delete, Notify, SecurityAssociation};
@@ -60,6 +62,10 @@ pub struct Session {
     /// The address IKE and ESP now go to (server:4500 when NAT-T is in use).
     pub peer: SocketAddr,
     pub natt: bool,
+    /// The server announced N(IKEV2_FRAGMENTATION_SUPPORTED) in `IKE_SA_INIT`.
+    pub peer_fragmentation: bool,
+    /// Collects `SKF` fragments of the server's INFORMATIONAL requests.
+    reasm: Reassembler,
     socket: UdpSocket,
     /// Next Message ID for requests *we* initiate.
     next_req_id: u32,
@@ -72,14 +78,24 @@ fn io_fail(e: io::Error) -> EapTlsFailure {
 
 /// Send `msg` and wait for the IKE response with Message ID `msg_id`,
 /// retransmitting the same bytes on timeout (RFC 7296 §2.1).
-fn exchange(
+///
+/// Every datagram that is a response with that Message ID goes to `accept`,
+/// which returns `Some` once the response is complete — a response may arrive
+/// as several `SKF` fragments, in any order and with duplicates (RFC 7383).
+/// Collected fragments are kept across retransmissions, so the server's
+/// retransmitted fragment set fills in whatever was lost. A datagram `accept`
+/// rejects (bad ICV, …) is dropped; the last such error is reported if the
+/// exchange times out.
+fn exchange<T>(
     sock: &UdpSocket,
     peer: SocketAddr,
     natt: bool,
     msg: &[u8],
     msg_id: u32,
     opts: &ConnectOptions,
-) -> Result<Vec<u8>, EapTlsFailure> {
+    accept: &mut dyn FnMut(&[u8]) -> Result<Option<T>, IkeError>,
+) -> Result<T, EapTlsFailure> {
+    let mut last_err: Option<IkeError> = None;
     let wire = if natt { wrap_ike_4500(msg) } else { msg.to_vec() };
     let mut buf = vec![0u8; 65535];
     for _ in 0..opts.attempts.max(1) {
@@ -109,11 +125,16 @@ fn exchange(
             };
             let Ok(h) = IkeHeader::parse(ike) else { continue };
             if h.flags.response && h.message_id == msg_id {
-                return Ok(ike.to_vec());
+                match accept(ike) {
+                    Ok(Some(done)) => return Ok(done),
+                    Ok(None) => {}
+                    Err(e) => last_err = Some(e),
+                }
             }
         }
     }
-    Err(EapTlsFailure(format!("no response from {peer} (message ID {msg_id})")))
+    let why = last_err.map(|e| format!("; last rejected datagram: {e}")).unwrap_or_default();
+    Err(EapTlsFailure(format!("no response from {peer} (message ID {msg_id}){why}")))
 }
 
 /// Our source address as the server sees it when nothing is in between — the
@@ -146,9 +167,9 @@ pub fn connect(
         natt::source_ip_notify(local.spi, 0, local_ip, local_port)
     };
     let dst_hash = natt::destination_ip_notify(local.spi, 0, opts.server.ip(), opts.server.port());
-    let request = initiator_request_with_notifies(&local, &opts.offer, &[src_hash, dst_hash]);
-    let response = exchange(&sock, opts.server, false, &request, 0, opts)?;
-    let (resp_natd, resp_cookie_or_err) = sa_init_notifies(&response);
+    let request = initiator_request_with_notifies(&local, &opts.offer, &[src_hash, dst_hash, fragmentation_supported()]);
+    let response = exchange(&sock, opts.server, false, &request, 0, opts, &mut |m| Ok(Some(m.to_vec())))?;
+    let (resp_natd, resp_cookie_or_err, peer_fragmentation) = sa_init_notifies(&response);
     if let Some(e) = resp_cookie_or_err {
         return Err(EapTlsFailure(format!("IKE_SA_INIT rejected: notify {e}")));
     }
@@ -172,9 +193,11 @@ pub fn connect(
     let mut init = EapTlsInitiator::new(sa, cfg, local_spi)?;
     let mut msg = init.start(entropy)?;
     let mut msg_id = 1u32;
+    let mut reasm = Reassembler::new();
     let (peer_spi, tunnel) = loop {
-        let resp = exchange(&sock, peer, natt, &msg, msg_id, opts)?;
-        match init.handle(&resp, entropy)? {
+        reasm.reset();
+        let resp = exchange(&sock, peer, natt, &msg, msg_id, opts, &mut |m| reasm.feed(m, init.sa().peer_sk()))?;
+        match init.handle_decrypted(&resp, entropy)? {
             EapTlsEvent::Reply(next) => {
                 msg = next;
                 msg_id += 1;
@@ -196,17 +219,27 @@ pub fn connect(
         peer_spi,
         peer,
         natt,
+        peer_fragmentation,
+        reasm: Reassembler::new(),
         socket: sock,
         next_req_id: msg_id + 1,
         last_keepalive: Instant::now(),
     })
 }
 
-/// From an `IKE_SA_INIT` response: the NAT detection hashes (source, dest) and
-/// the first error notify type, if any.
-fn sa_init_notifies(response: &[u8]) -> (Option<(Vec<u8>, Vec<u8>)>, Option<u16>) {
-    let Ok(h) = IkeHeader::parse(response) else { return (None, None) };
-    let (mut src, mut dst, mut err) = (None, None, None);
+/// N(IKEV2_FRAGMENTATION_SUPPORTED) (RFC 7383 §3): tells the server it may
+/// split its encrypted messages into SKF fragments. strongSwan only fragments
+/// for a peer that sent this.
+fn fragmentation_supported() -> Notify {
+    Notify::status(notify_type::IKEV2_FRAGMENTATION_SUPPORTED, Vec::new())
+}
+
+/// From an `IKE_SA_INIT` response: the NAT detection hashes (source, dest), the
+/// first error notify type if any, and whether the server also announced
+/// fragmentation support.
+fn sa_init_notifies(response: &[u8]) -> (Option<(Vec<u8>, Vec<u8>)>, Option<u16>, bool) {
+    let Ok(h) = IkeHeader::parse(response) else { return (None, None, false) };
+    let (mut src, mut dst, mut err, mut frag) = (None, None, None, false);
     for p in payloads(h.next_payload, &response[IkeHeader::LEN..]) {
         let Ok(p) = p else { break };
         if p.payload_type != PayloadType::Notify {
@@ -216,11 +249,12 @@ fn sa_init_notifies(response: &[u8]) -> (Option<(Vec<u8>, Vec<u8>)>, Option<u16>
         match n.notify_type {
             notify_type::NAT_DETECTION_SOURCE_IP => src = Some(n.data),
             notify_type::NAT_DETECTION_DESTINATION_IP => dst = Some(n.data),
+            notify_type::IKEV2_FRAGMENTATION_SUPPORTED => frag = true,
             t if t < 16384 => err = err.or(Some(t)),
             _ => {}
         }
     }
-    (src.zip(dst), err)
+    (src.zip(dst), err, frag)
 }
 
 impl Session {
@@ -288,7 +322,10 @@ impl Session {
         if h.initiator_spi != self.sa.spi_i || h.flags.response || h.exchange_type != ExchangeType::Informational {
             return Ok(Received::Control);
         }
-        let inner = open_informational(&self.sa, msg)?;
+        let Some(dec) = self.reasm.feed(msg, self.sa.peer_sk())? else {
+            return Ok(Received::Control); // more fragments to come
+        };
+        let inner = inner_payloads(dec.first, &dec.inner)?;
         let closed = inner.iter().any(|(t, _)| *t == PayloadType::Delete);
         let mut iv = [0u8; 8];
         entropy.fill(&mut iv);
