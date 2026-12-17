@@ -131,6 +131,8 @@ public final class RykeEapTlsSession {
     ///   - eapIdentity: EAP identity (UPN), matched against the client certificate.
     ///   - caDER: trusted CA certificate(s), DER (may be concatenated).
     ///   - clientChainDER: client certificate chain, DER, leaf first.
+    ///   - rekeyChildAfterSeconds / rekeyIkeAfterSeconds: when the client rekeys the
+    ///     CHILD SA / IKE SA by itself (0: the library default, 50 min / 7 h 30 min).
     public static func connect(
         server: String,
         serverName: String,
@@ -141,6 +143,8 @@ public final class RykeEapTlsSession {
         tls13: Bool = false,
         timeoutMs: UInt32 = 3000,
         attempts: UInt32 = 4,
+        rekeyChildAfterSeconds: UInt32 = 0,
+        rekeyIkeAfterSeconds: UInt32 = 0,
         now: Date = Date()
     ) throws -> RykeEapTlsSession {
         var signer: SignerBox?
@@ -183,6 +187,8 @@ public final class RykeEapTlsSession {
                                 p.now_unix = UInt64(now.timeIntervalSince1970)
                                 p.timeout_ms = timeoutMs
                                 p.attempts = attempts
+                                p.rekey_child_after_s = rekeyChildAfterSeconds
+                                p.rekey_ike_after_s = rekeyIkeAfterSeconds
                                 p.flags = flags
                                 return ryke_vpn_connect_eap_tls(&p, &out, &info)
                             }
