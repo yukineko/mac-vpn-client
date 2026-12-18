@@ -1,0 +1,175 @@
+[spec]
+id = "ne-scaffold"
+title = "NEPacketTunnelProvider の雛形(Swift、libryke_eval.a 使用)"
+status = "draft"
+provenance_commit = "715b6e8"
+date = "2026-12-19"
+canon = []
+
+[[requirement]]
+id = "R1"
+assumptions = ["A1", "A6", "A7", "A8", "A9"]
+platforms = ["macos"]
+statement = "RykeTunnelInfo を NEPacketTunnelNetworkSettings に変換し、IPv4 範囲を最小の CIDR 分割に直す TunnelSettings.swift と、証明書切り替えの判定ロジック RotationPolicy.swift が、swiftc ビルドしたテスト実行ファイルで期待どおりに動く。"
+acceptance = [
+    "`cargo test --test swift_tunnel_settings` が exit 0 で通る（tests/swift/tunnel_settings_test.swift と apple/PacketTunnel/TunnelSettings.swift を swiftc でビルドして実行し、実行ファイルの exit 0 を Rust テストが assert する）。",
+    "範囲 10.0.0.0–10.255.255.255 は 10.0.0.0/255.0.0.0 の 1 本だけになる。",
+    "範囲 192.168.100.0–192.168.100.255 は /24（255.255.255.0）の 1 本だけになる。",
+    "範囲 10.0.0.1–10.0.0.6 は 10.0.0.1/255.255.255.255、10.0.0.2/255.255.255.254、10.0.0.4/255.255.255.254、10.0.0.6/255.255.255.255 のちょうど 4 本になる。",
+    "範囲 0.0.0.0–255.255.255.255 は NEIPv4Route.default() になる。NEIPv4Route の比較は == ではなく destinationAddress と destinationSubnetMask の値で行う(== はオブジェクト同一性のため)。",
+    "start > end の範囲は、変換が分割結果を返さずエラーにする。",
+    '仮想 IP（dns_count=2、route_count=2 の RykeTunnelInfo）から作った設定は次を満たす。ipv4Settings.addresses が仮想 IP、subnetMasks が ["255.255.255.255"]、includedRoutes が経路を CIDR 分割した結果、dnsSettings.servers が DNS 2 件。変換は RykeTunnelInfo に加えて接続先 server 文字列("a.b.c.d:port")を入力に取り、tunnelRemoteAddress がそのホスト部(a.b.c.d)と一致する。',
+    "証明書切り替えの判定ロジックを NE に依存しない apple/PacketTunnel/RotationPolicy.swift に置き(CertificateSource プロトコルを含む)、テストダブルの CertificateSource で検査する: ryke_vpn_needs_rotation 相当の判定が 1 のとき新しい証明書を取得して再接続を要求し、0 のときは何もしない。テスト実行ファイルは RotationPolicy.swift もビルドに含める(判定関数は C ABI の ryke_vpn_needs_rotation を注入可能な関数として受け取り、テストでは固定値を返す関数を渡す)。",
+    "has_ipv4 == 0 の RykeTunnelInfo はエラーになる。",
+    "dns_truncated == 1 または routes_truncated == 1 のとき、変換結果と警告の両方を返す（変換は続ける）。両方 0 のときは警告が空。",
+]
+canon = [
+    "docs/DESIGN.md:16 「| スプリットトンネル | `includedRoutes` で VPN 側サブネットだけを流す |」",
+    "docs/DESIGN.md:23 「setTunnelNetworkSettings: 仮想 IP / includedRoutes / DNS」",
+    "include/ryke_vpn.h:61-64 「typedef struct RykeRoute { uint8_t start[4]; /* IPv4, network byte order */ uint8_t end[4]; } RykeRoute;」",
+    "include/ryke_vpn.h:67-70 「uint8_t has_ipv4; /* 1 if the server assigned a virtual IPv4 */」「uint8_t dns_truncated; /* 1 if the server sent more than RYKE_MAX_DNS */」「uint8_t routes_truncated; /* 1 if the server sent more than RYKE_MAX_ROUTES */」",
+    "tests/swift_smoke.rs（swiftc + staticlib ビルド手順、-module-cache-path）",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R2"
+assumptions = ["A1", "A3", "A4", "A5", "A6", "A11"]
+platforms = ["macos"]
+statement = "RykeBridge.swift が、ソフトウェア SecKey 署名で loopback のフォーク Server に接続し、N 個のパケットを欠落・改変なしでエコー往復できる。"
+acceptance = [
+    "`cargo test --test swift_bridge` が exit 0 で通る。",
+    "Rust テストは別スレッドでフォークの Server を起動する。Server は仮想 IP、DNS 2 件、経路 2 件を設定済みで、受けた Tunnel パケットをそのまま送り返す（エコー）。",
+    "Rust テストは p256 ソフトウェア鍵で(Ca::issue_for_public_key で)証明書・CA・秘密鍵（X9.63 の 04||X||Y||D）を発行し、一時ファイルに書いて Swift 実行ファイル（tests/swift/bridge_test.swift + RykeBridge.swift + TunnelSettings.swift）に渡す。あわせて server アドレス、client_id、server_id、証明書検査に使う now_unix(テストの固定時刻 T0 + n*HOUR。実時計は証明書の有効期間前なので使わない)も引数で渡し、RykeSession.connect は now_unix を引数に取る。",
+    "Swift は SecKeyCreateWithData で SecKey を作り、kSecKeyAlgorithmECDSASignatureDigestX962SHA256 で署名するコールバックを使って接続する。",
+    "Swift は別スレッドで N=50 個のパケットを send し、受信ループで 50 個を受ける。全パケットが送信内容とバイト一致するときだけ exit 0、1 個でも欠落・不一致なら非 0。",
+    "Rust 側のエコーは Server 側 Tunnel を別スレッドで回し、エコーしたパケット数と内容の SHA-256 の連結ダイジェストをチャネルで返す。エコーは 50 個で終わる(または 5 秒の read timeout で終わる)。テストはそのスレッドを join し、エコー数 == 50 と、Swift が出力した送信パケットのダイジェストとの一致を assert する(Server を経由せずに Swift だけで通ることを防ぐ)。",
+    "Rust テストは Swift の exit 0 を assert する。さらに Swift が出力した TunnelInfo が、仮想 IP・DNS 2 件・経路 2 件（10.0.0.0–10.255.255.255、192.168.100.0–192.168.100.255）と一致することを assert する。",
+    "RykeSession への send / recv / close はすべて 1 つのロックで直列化される。recv は短いタイムアウト（既定 20ms）で回り、RYKE_ERR_TIMEOUT はエラーとせず空として扱う。これにより、受信ループが回っていても send が待たされ続けない。ロックによる直列化はこのテストでは検出できない(ロック無しでも UDP と別 SA のため通りうる)ので、コードレビューで確認し、テストでは未検証として報告する(A3)。",
+]
+canon = [
+    "include/ryke_vpn.h:9-10 「Threading: a RykeSession must not be used from more than one thread at a time.」「Callers serialise access (e.g. one dispatch queue per session).」",
+    "include/ryke_vpn.h:36-41 「Sign the 32-byte SHA-256 digest with the P-256 private key (e.g. SecKeyCreateSignature with kSecKeyAlgorithmECDSASignatureDigestX962SHA256) and write the X9.62 DER ECDSA signature」",
+    "include/ryke_vpn.h:30 「#define RYKE_ERR_TIMEOUT  (-5) /* no packet within timeout */」",
+    "include/ryke_vpn.h:93-94 「int32_t ryke_vpn_recv(RykeSession *session, uint8_t *buf, size_t cap, size_t *out_len, uint32_t timeout_ms);」",
+    "include/ryke_vpn.h:96-97 「/* Free a session. NULL is a no-op. */」（Swift の close が対応する関数）",
+    "tests/ffi_session.rs（フォーク Server + Tunnel を使った loopback 接続の先行例）",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R3"
+assumptions = ["A1", "A2", "A6", "A10"]
+platforms = ["macos"]
+statement = "apple/PacketTunnel の 4 つの Swift ファイル(PacketTunnelProvider・RykeBridge・TunnelSettings・RotationPolicy)が swiftc でコンパイル・リンクでき、Info.plist と entitlements が NE 拡張として必要な値を持つ。"
+acceptance = [
+    "`cargo test --test ne_provider_build` が exit 0 で通る。",
+    "Rust テストは、PacketTunnelProvider.swift、RykeBridge.swift、TunnelSettings.swift、RotationPolicy.swift を `swiftc -parse-as-library -emit-library -module-name PacketTunnel -import-objc-header include/ryke_vpn.h` でビルドし、成功する。ビルドには libryke_eval.a、-framework NetworkExtension、-framework Security、ヘッダ記載の native-static-libs を渡す。",
+    "出力 dylib を `nm` で見ると、定義済み(U でない)の `_OBJC_CLASS_$__TtC12PacketTunnel20PacketTunnelProvider` が存在する(フレームワーク側の NEPacketTunnelProvider の未定義参照では満たせない。NSClassFromString(\"PacketTunnel.PacketTunnelProvider\") が解決する名前であり、PRODUCT_MODULE_NAME=PacketTunnel のときの Info.plist の値に対応する)。",
+    "ryke_vpn_connect が未解決（U）でなく、定義済みの記号として dylib に含まれる。",
+    "`plutil -lint` が Info.plist と PacketTunnel.entitlements の両方で成功する。",
+    "Info.plist の NSExtension.NSExtensionPointIdentifier が com.apple.networkextension.packet-tunnel。",
+    "Info.plist の NSExtension.NSExtensionPrincipalClass が $(PRODUCT_MODULE_NAME).PacketTunnelProvider。",
+    "entitlements の com.apple.developer.networking.networkextension 配列に packet-tunnel-provider が含まれる。また keychain-access-groups キーが存在する。",
+    "PacketTunnelProvider.swift の証明書切り替えは ryke_vpn_needs_rotation で判定し、CertificateSource プロトコル経由で新しい証明書を得る。この配線は実機でしか動かせないため、コンパイル・リンクとコードレビューのみで確認し、動作は未検証として報告する（A2）。",
+]
+canon = [
+    "docs/DESIGN.md:13 「| 実装方式 | NetworkExtension (NEPacketTunnelProvider) + Rust の IKEv2/ESP 実装(FFI) |」",
+    "docs/DESIGN.md:21-23 「NEPacketTunnelProvider (Swift)」「packetFlow  <-> FFI <-> Rust IKEv2/ESP」「setTunnelNetworkSettings: 仮想 IP / includedRoutes / DNS」",
+    "include/ryke_vpn.h:2-7 「Intended caller: a NEPacketTunnelProvider written in Swift, via a bridging header.」「Link: libryke_eval.a plus the native libs printed by `cargo rustc --lib --crate-type staticlib -- --print native-static-libs`」",
+    "include/ryke_vpn.h:99 「/* 1 if the certificate should be rotated now (30 minutes before not_after), else 0. */」",
+    "tests/swift_smoke.rs（native-static-libs の取得、-framework / -l / -L の引き渡し、-module-cache-path）",
+]
+falsifiable = true
+
+[[requirement]]
+id = "R4"
+assumptions = ["A5"]
+kind = "guard"
+statement = "既存の Rust テスト群が、この変更の後もすべて通る（回帰ガード）。"
+acceptance = [
+    "`cargo test --test license --test cert_handshake --test esp_roundtrip --test cert_expiry --test report --test fork --test external_signer --test secure_enclave --test anti_replay --test tunnel_config --test rotation --test csr --test csr_secure_enclave --test ffi_session --test ffi_errors --test c_header --test swift_smoke` が exit 0 で通る。",
+    "新しい Rust 依存を追加しない（Cargo.toml / Cargo.lock の依存が増えない）。Rust 側の変更は tests/*.rs の追加だけにとどまる。",
+]
+canon = [
+    "tests/ に既存の上記テスト群（Glob で存在を確認済み）",
+    "include/ryke_vpn.h（C ABI は変更しない前提）",
+]
+falsifiable = true
+
+[[assumption]]
+id = "A1"
+statement = "参考実装として作る。実機での NE 起動、Xcode プロジェクト、コンテナアプリ（NETunnelProviderManager の設定）、署名、iOS、IPv6、証明書発行 API、オンデマンド接続は範囲外とする。"
+basis = "要望の記述による。DESIGN.md には NE 起動の詳細がなく、ユーザーが選んだ範囲は swiftc でのコンパイル・リンクまで。元に戻せる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A2"
+statement = "startTunnel / stopTunnel / 証明書切り替えの配線は実機でしか動かせない。R3 のコンパイル・リンクとコードレビューで確認し、動作は未検証として報告する。"
+basis = "NE の実機起動には Apple Developer Team と entitlement が必要で、canon にもその取り決めはない。要望が範囲外としている。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A3"
+statement = "1 セッションの呼び出しはロックで直列化し、recv は短いタイムアウト（既定 20ms）で回す。FFI 側をスレッド安全にする変更は範囲外とする。ロックによる直列化はテストで検出できないので、コードレビューで確認し、テストでは未検証として報告する。"
+basis = "ryke_vpn.h の Threading 規約は直列化を呼び出し側の責務としている。20ms という値は canon に書かれておらず、要望が決めた値。後から差し替えられる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A4"
+statement = "SE 鍵は Keychain に永続化したものを kSecAttrApplicationTag で引く想定とする。R2 のテストはソフトウェア SecKey を使い、SE 鍵での署名は既存の swift_smoke が担う。"
+basis = "DESIGN.md:25 に「Secure Enclave 端末鍵」とあるが、Keychain の引き方は canon に書かれていない。要望の選択に従う。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A5"
+statement = "新しい Rust 依存は追加しない。Rust 側の変更は tests/*.rs だけにする。"
+basis = "要望による。src/ や ABI を変えない方針で、後から変更できる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A6"
+statement = "swiftc と NetworkExtension.framework は fde の sandbox 内で使える前提とする。使えない場合は RED のまま報告する。"
+basis = "要望による。前回の実行で swiftc + Security が動いたことが根拠。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A7"
+statement = 'tunnelRemoteAddress には、接続先 server 文字列（"a.b.c.d:port"）のホスト部（a.b.c.d）を使う。R1 のテストは非空であること、およびホスト部と一致することを検査する。'
+basis = 'canon は tunnelRemoteAddress の値を決めていない。DESIGN.md:23 は設定項目として仮想 IP / includedRoutes / DNS を挙げるだけで、ryke_vpn.h:48 の server は "a.b.c.d:port" 形式。サーバー IP が自然な値として最も妥当。'
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A8"
+statement = "IPv4 範囲の「最小分割」は、範囲を覆う最小個数のアライメント済み CIDR ブロックの列と定義する。0.0.0.0–255.255.255.255 だけは NEIPv4Route.default() にする。"
+basis = "canon は分割アルゴリズムを定義していない。要望の検査例（10.0.0.1–10.0.0.6 が /32,/31,/31,/32 の 4 本）と整合する標準的な定義を採った。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A9"
+statement = "dns_truncated / routes_truncated の警告は、変換結果とともに返す警告文字列（または列挙値）の配列とする。戻り値の形（Swift の型）は実装者が決める。テストは、警告が非空であることと、変換結果が得られていることを検査する。"
+basis = "ryke_vpn.h は truncated フラグの意味だけを定義し、Swift 側の警告の表現は canon にない。観測可能な pass/fail は保てる。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A10"
+statement = "R3 の nm 検査は、定義済み(U でない)の `_OBJC_CLASS_$__TtC12PacketTunnel20PacketTunnelProvider` があることで判定する(Swift の mangling は繰り返し語を省略するので、Swift メタデータ記号に PacketTunnelProvider の文字列は現れない。逆にフレームワークの U 参照はその文字列を含むので部分一致では判定しない)。ryke_vpn_connect は `nm` で U でなく T として出ることで判定する。staticlib は swift_smoke と同じく cargo rustc --crate-type staticlib で作り、SDK も同じ方法で渡す。"
+basis = "Swift の name mangling の完全形は canon にない。要望の「PacketTunnel と PacketTunnelProvider を含む型メタデータの記号」を機械判定できる形に落とした。"
+reversible = true
+blocking = false
+
+[[assumption]]
+id = "A11"
+statement = "要望の RykeSession.close は ryke_vpn_free を呼ぶ実装とし、二重 free を防ぐため close は冪等にする。"
+basis = "ryke_vpn.h に ryke_vpn_close はなく、解放は `void ryke_vpn_free(RykeSession *session);`（NULL は no-op）。要望の close はこれに対応づけるのが自然。"
+reversible = true
+blocking = false

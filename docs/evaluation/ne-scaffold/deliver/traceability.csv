@@ -1,0 +1,8 @@
+﻿"要件ID","試験コマンド","結果","終了コード","コミット","証跡ID","kind"
+"R1","cargo test --test swift_tunnel_settings","失敗を確認","101","c77d50d6d522cc8fba8807b97509acec49f8677d","EV-1",""
+"R1","cargo test --test swift_tunnel_settings","合格","0","61875f915918dba80f62e5f442cb46377e844615","EV-4",""
+"R2","cargo test --test swift_bridge","失敗を確認","101","c77d50d6d522cc8fba8807b97509acec49f8677d","EV-2",""
+"R2","cargo test --test swift_bridge","合格","0","61875f915918dba80f62e5f442cb46377e844615","EV-5",""
+"R3","cargo test --test ne_provider_build","失敗を確認","101","c77d50d6d522cc8fba8807b97509acec49f8677d","EV-3",""
+"R3","cargo test --test ne_provider_build","合格","0","61875f915918dba80f62e5f442cb46377e844615","EV-6",""
+"R4","cargo test --test license --test cert_handshake --test esp_roundtrip --test cert_expiry --test report --test fork --test external_signer --test secure_enclave --test anti_replay --test tunnel_config --test rotation --test csr --test csr_secure_enclave --test ffi_session --test ffi_errors --test c_header --test swift_smoke","合格(失敗確認なし)","0","61875f915918dba80f62e5f442cb46377e844615","EV-7","guard"

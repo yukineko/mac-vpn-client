@@ -1,0 +1,20 @@
+{
+  "decision": "ratify",
+  "author": "claude-opus-5-5 (main session, spec author)",
+  "verifier": "condukt:condukt-verifier subagent (2 rounds, separate context)",
+  "rationale": "参考実装のスコープで R1-R4 が既存の C ABI・staticlib・swiftc 手順から実装・検査可能であることを検証者が確認した(NE の設定オブジェクトは entitlement なしの実行ファイルで生成でき、NetworkExtension へのリンクと ObjC クラス記号も scratchpad で実測)。実時計で証明書が無効になる問題、Server を経由しない往復、フレームワーク記号で通る nm 判定を acceptance で塞ぎ、ロック直列化は検出不能として未検証報告に回した。最終ラウンドの残指摘(R3 を 4 ファイルに、A3 の文言)も反映した。",
+  "findings": [
+    {"id": "F1", "claim": "R2 で Swift が実時計を使うと証明書が有効期間前で接続できない", "evidence_quote": "src/pki.rs:19 「pub const T0: u64 = 1_800_000_000;」", "status": "CONFIRMED", "resolution": "now_unix(T0+n*HOUR)を Swift に渡し、connect の引数にする"},
+    {"id": "F2", "claim": "ロック直列化と別スレッド送信がテストで検出されない", "evidence_quote": "R2(修正前)「往復テスト中のデッドロックなしで観測する」", "status": "CONFIRMED", "resolution": "R2 と A3 に検出不能・コードレビュー・未検証報告と明記"},
+    {"id": "F3", "claim": "Server を経由せず Swift だけで R2 が通りうる", "evidence_quote": "R2(修正前)「全パケットが送信内容とバイト一致するときだけ exit 0」", "status": "CONFIRMED", "resolution": "Rust のエコースレッドがエコー数とダイジェストを返し、==50 と Swift 出力との一致を assert"},
+    {"id": "F4", "claim": "A10 の nm 判定がフレームワークの未定義参照で通り、例示の記号も誤り", "evidence_quote": "scratchpad の nm 実測 「T _$s12PacketTunnel0aB8ProviderCMa」「U _OBJC_CLASS_$_NEPacketTunnelProvider」", "status": "CONFIRMED", "resolution": "定義済みの _OBJC_CLASS_$__TtC12PacketTunnel20PacketTunnelProvider で判定"},
+    {"id": "F5", "claim": "NE の設定オブジェクトを NE 外の実行ファイルで作れるか", "evidence_quote": "scratchpad 実測 「0.0.0.0 0.0.0.0 2 127.0.0.1」 rc=0", "status": "REFUTED", "refutation_evidence": "entitlement なしで生成できた。NEIPv4Route の == は同一性なので値で比較すると明記"},
+    {"id": "F6", "claim": "10.0.0.1–10.0.0.6 の最小分割の期待値", "evidence_quote": "R1「.1/32、.2/31、.4/31、.6/32」", "status": "REFUTED", "refutation_evidence": "アライメントから 4 本が最小。マスク表記に統一"},
+    {"id": "F7", "claim": "tunnelRemoteAddress の検査が非空と一致で食い違い、入力が TunnelInfo に無い", "evidence_quote": "A7「ホスト部と一致することを検査する」", "status": "CONFIRMED", "resolution": "変換が server 文字列も入力に取り、ホスト部一致を検査"},
+    {"id": "F8", "claim": "X9.63 鍵形式と署名アルゴリズム", "evidence_quote": "include/ryke_vpn.h 「kSecKeyAlgorithmECDSASignatureDigestX962SHA256」", "status": "REFUTED", "refutation_evidence": "04||X||Y||D は SecKeyCreateWithData の EC 秘密鍵形式。issue_for_public_key を使う"},
+    {"id": "F9", "claim": "dylib リンクと ryke_vpn_connect の T 判定", "evidence_quote": "swiftc -emit-library は未定義記号をエラーにする", "status": "REFUTED", "refutation_evidence": "アーカイブは参照されたメンバだけ取り込むので T は呼び出しの証拠になる"},
+    {"id": "F10", "claim": "Info.plist の $(PRODUCT_MODULE_NAME) が展開されない", "evidence_quote": "R3「$(PRODUCT_MODULE_NAME).PacketTunnelProvider」", "status": "REFUTED", "refutation_evidence": "このビルドは plist を読まない。Xcode テンプレートの通常値で、F4 の ObjC クラス名と対応"},
+    {"id": "F11", "claim": "証明書切り替えの配線が未検証", "evidence_quote": "R3「コードレビューのみで確認し、動作は未検証として報告する（A2）」", "status": "CONFIRMED", "resolution": "判定ロジックを RotationPolicy.swift に分け R1 でテストダブル検査、実配線はコードレビュー"},
+    {"id": "G1", "claim": "R3 が 3 ファイルだけをビルドし RotationPolicy.swift と矛盾", "evidence_quote": "R3「apple/PacketTunnel の 3 つの Swift ファイルが」", "status": "CONFIRMED", "resolution": "R3 を 4 ファイルに変更"}
+  ]
+}
